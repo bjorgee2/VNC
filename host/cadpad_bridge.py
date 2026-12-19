@@ -1,0 +1,197 @@
+"""CADPad bridge: serves the iPad web client and relays its WebSocket to a VNC server.
+
+Runs on the SolidWorks PC next to a normal VNC server (TightVNC, UltraVNC,
+TigerVNC...). The iPad opens http://<pc>:6080 and everything goes through
+this one port:
+
+    iPad Safari --HTTP/WebSocket--> cadpad_bridge (port 6080) --TCP--> VNC server (localhost:5900)
+
+Only private-network clients (LAN, Tailscale, localhost) are allowed by default.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import ipaddress
+import logging
+import socket
+import ssl
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+
+log = logging.getLogger("cadpad")
+
+DEFAULT_ALLOW = [
+    "127.0.0.0/8", "::1/128",
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",   # home / office LAN
+    "100.64.0.0/10", "fd7a:115c:a1e0::/48",             # Tailscale
+    "fe80::/10", "fc00::/7",
+]
+
+TARGET = web.AppKey("target", tuple)
+CLIENT = web.AppKey("client_dir", Path)
+ALLOW = web.AppKey("allow", object)
+
+CLIENT_DIR = Path(__file__).resolve().parent.parent / "client"
+
+
+def parse_target(s: str) -> tuple[str, int]:
+    host, _, port = s.rpartition(":")
+    if not host:
+        return s, 5900
+    return host.strip("[]"), int(port)
+
+
+@web.middleware
+async def allowlist_mw(request: web.Request, handler):
+    nets = request.app[ALLOW]
+    if nets is not None:
+        peer = request.remote or ""
+        try:
+            ip = ipaddress.ip_address(peer.split("%")[0])
+            if ip.version == 6 and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            ok = any(ip in n for n in nets)
+        except ValueError:
+            ok = False
+        if not ok:
+            log.warning("refused connection from %s (not in --allow list)", peer)
+            raise web.HTTPForbidden(text="Address not allowed\n")
+    return await handler(request)
+
+
+@web.middleware
+async def no_cache_mw(request: web.Request, handler):
+    resp = await handler(request)
+    # The client is small; always fetch fresh copies so updates show up.
+    if isinstance(resp, web.StreamResponse) and not isinstance(resp, web.WebSocketResponse):
+        resp.headers.setdefault("Cache-Control", "no-cache")
+    return resp
+
+
+async def websockify(request: web.Request) -> web.WebSocketResponse:
+    ws = web.WebSocketResponse(protocols=("binary",), max_msg_size=0, compress=False, heartbeat=20)
+    await ws.prepare(request)
+    host, port = request.app[TARGET]
+    peer = request.remote
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=5)
+    except (OSError, asyncio.TimeoutError) as e:
+        log.error("cannot reach VNC server at %s:%s: %s", host, port, e)
+        await ws.close(code=1011, message=b"VNC server unreachable")
+        return ws
+
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        # Pointer events are tiny; send them right away.
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    log.info("session start %s -> %s:%s", peer, host, port)
+
+    async def vnc_to_ws():
+        try:
+            while True:
+                data = await reader.read(256 * 1024)
+                if not data:
+                    break
+                await ws.send_bytes(data)
+        except (ConnectionResetError, OSError):
+            pass
+        finally:
+            await ws.close()
+
+    pump = asyncio.create_task(vnc_to_ws())
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.BINARY:
+                writer.write(msg.data)
+                await writer.drain()
+            elif msg.type == WSMsgType.TEXT:
+                writer.write(msg.data.encode("latin-1"))
+                await writer.drain()
+            elif msg.type == WSMsgType.ERROR:
+                break
+    except (ConnectionResetError, OSError):
+        pass
+    finally:
+        pump.cancel()
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
+        log.info("session end %s", peer)
+    return ws
+
+
+async def index(request: web.Request) -> web.FileResponse:
+    return web.FileResponse(request.app[CLIENT] / "index.html")
+
+
+def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
+             allow: list[str] | None = DEFAULT_ALLOW) -> web.Application:
+    app = web.Application(middlewares=[allowlist_mw, no_cache_mw])
+    app[TARGET] = target
+    app[CLIENT] = client_dir
+    app[ALLOW] = None if allow is None else [ipaddress.ip_network(a, strict=False) for a in allow]
+    app.router.add_get("/websockify", websockify)
+    app.router.add_get("/", index)
+    app.router.add_static("/", client_dir, show_index=False, follow_symlinks=False)
+    return app
+
+
+def local_addresses() -> list[str]:
+    addrs = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addrs.add(info[4][0])
+    except OSError:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # no packets sent; picks the LAN interface
+            addrs.add(s.getsockname()[0])
+    except OSError:
+        pass
+    return sorted(a for a in addrs if not a.startswith("127."))
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--listen", default="0.0.0.0", help="address to listen on (default 0.0.0.0)")
+    p.add_argument("--port", type=int, default=6080, help="port for the iPad to open (default 6080)")
+    p.add_argument("--vnc", default="localhost:5900", help="VNC server host:port (default localhost:5900)")
+    p.add_argument("--cert", help="TLS certificate (PEM) to serve https/wss")
+    p.add_argument("--key", help="TLS private key (PEM)")
+    p.add_argument("--allow", action="append", metavar="CIDR",
+                   help="client networks to allow (repeatable). Default: LAN + Tailscale ranges")
+    p.add_argument("--allow-any", action="store_true", help="allow every client address (not recommended)")
+    p.add_argument("--client-dir", type=Path, default=CLIENT_DIR, help=argparse.SUPPRESS)
+    p.add_argument("-v", "--verbose", action="store_true")
+    a = p.parse_args(argv)
+
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+
+    ssl_ctx = None
+    if a.cert:
+        ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ssl_ctx.load_cert_chain(a.cert, a.key)
+
+    allow = None if a.allow_any else (a.allow or DEFAULT_ALLOW)
+    app = make_app(parse_target(a.vnc), a.client_dir, allow)
+
+    scheme = "https" if ssl_ctx else "http"
+    print(f"\nCADPad bridge -> VNC at {a.vnc}")
+    print("Open one of these on the iPad (Safari, then Share > Add to Home Screen):")
+    for ip in local_addresses() or ["<this-pc-ip>"]:
+        print(f"    {scheme}://{ip}:{a.port}/")
+    print("Press Ctrl+C to stop.\n")
+    web.run_app(app, host=a.listen, port=a.port, ssl_context=ssl_ctx, print=None,
+                access_log=None)
+
+
+if __name__ == "__main__":
+    main()

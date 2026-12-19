@@ -1,0 +1,10 @@
+{
+  "name": "cadpad",
+  "private": true,
+  "description": "SolidWorks over VNC on iPad, designed for the Apple Pencil",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/gestures.test.mjs",
+    "e2e": "node tests/e2e.mjs"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "CADPad",
+  "short_name": "CADPad",
+  "description": "Remote SolidWorks for iPad and Apple Pencil",
+  "start_url": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#1b1d21",
+  "theme_color": "#1b1d21",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}
