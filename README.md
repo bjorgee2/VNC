@@ -120,8 +120,10 @@ Properties) and is often faster with its screen-capture driver. TigerVNC's
 
 ### 2. Start the bridge
 
-Copy this repository to the PC (or `git clone` it), then double-click
-**`host\start.bat`**. The first run:
+Copy the **whole** repository to a folder on the PC's local disk, for example
+`C:\CADPad` (GitHub → *Code → Download ZIP*, then extract it). It must contain
+both `host\` and `client\`. Then double-click **`C:\CADPad\host\start.bat`**.
+Avoid running it from a network share: it works, but Python is slow there. The first run:
 
 - creates a private Python environment in `host\.venv` and installs `aiohttp`.
   Python 3.10 or later is needed: `winget install Python.Python.3.12`.

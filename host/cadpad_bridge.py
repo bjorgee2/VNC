@@ -34,7 +34,19 @@ TARGET = web.AppKey("target", tuple)
 CLIENT = web.AppKey("client_dir", Path)
 ALLOW = web.AppKey("allow", object)
 
-CLIENT_DIR = Path(__file__).resolve().parent.parent / "client"
+HERE = Path(__file__).resolve().parent
+
+
+def find_client_dir() -> Path | None:
+    """Locate the web app: works with the repo layout (host/ next to client/)
+    and with everything copied flat into one folder."""
+    for d in (HERE.parent / "client", HERE / "client", Path.cwd() / "client", HERE):
+        if (d / "index.html").is_file() and (d / "js" / "app.js").is_file():
+            return d
+    return None
+
+
+CLIENT_DIR = find_client_dir() or HERE.parent / "client"
 
 
 def parse_target(s: str) -> tuple[str, int]:
@@ -167,7 +179,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--allow", action="append", metavar="CIDR",
                    help="client networks to allow (repeatable). Default: LAN + Tailscale ranges")
     p.add_argument("--allow-any", action="store_true", help="allow every client address (not recommended)")
-    p.add_argument("--client-dir", type=Path, default=CLIENT_DIR, help=argparse.SUPPRESS)
+    p.add_argument("--client-dir", type=Path, default=None,
+                   help="folder containing the web app's index.html (found automatically)")
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args(argv)
 
@@ -180,8 +193,18 @@ def main(argv: list[str] | None = None) -> None:
         ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         ssl_ctx.load_cert_chain(a.cert, a.key)
 
+    client_dir = a.client_dir or find_client_dir()
+    if client_dir is None or not (client_dir / "index.html").is_file():
+        print("\nCannot find the CADPad web app (the 'client' folder with index.html).")
+        print(f"Looked next to {HERE}.")
+        print("Copy the WHOLE CADPad folder so it contains both 'host' and 'client', e.g.")
+        print("    C:\\CADPad\\host\\start.bat")
+        print("    C:\\CADPad\\client\\index.html")
+        print("or pass --client-dir <path-to-client>.\n")
+        raise SystemExit(2)
+
     allow = None if a.allow_any else (a.allow or DEFAULT_ALLOW)
-    app = make_app(parse_target(a.vnc), a.client_dir, allow)
+    app = make_app(parse_target(a.vnc), client_dir, allow)
 
     scheme = "https" if ssl_ctx else "http"
     print(f"\nCADPad bridge -> VNC at {a.vnc}")
