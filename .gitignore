@@ -2,3 +2,4 @@ host/.venv/
 __pycache__/
 node_modules/
 *.pem
+host/.display-original.json

@@ -165,11 +165,22 @@ create a Task Scheduler task "At log on".
 
 ## Getting the best experience
 
-- **Match the PC's resolution to the iPad.** VNC shows the PC's real desktop,
-  scaled to fit. A 4K desktop squeezed onto 11 inches makes SolidWorks' UI tiny.
-  Use a resolution near the iPad's aspect ratio (for example 1920×1340 or
-  2388×1668 with 150–200 % Windows scaling). If the PC has no monitor, an HDMI
-  dummy plug or a virtual display driver gives you any resolution you want.
+- **The resolution changes automatically.** VNC shows the PC's real desktop
+  scaled to fit, so a 4K desktop squeezed onto 11 inches makes SolidWorks' UI
+  tiny. When the iPad connects, the bridge switches the PC's main display to
+  the mode closest to the iPad's shape. For example, a 4K monitor becomes
+  1600×1200 for an 11" iPad. It switches back 20 seconds after the iPad
+  disconnects, or when the bridge stops.
+  - Choose *Settings → PC resolution* (from "Largest text" to "Most room") to
+    trade interface size against workspace.
+  - Turn it off in Settings, or start the bridge with `--no-resize`.
+  - The change is temporary and never saved. If the bridge window is closed
+    abruptly, the next start (or a reboot) restores the original resolution.
+  - The monitor at the PC shows the changed resolution while you're connected.
+  - The modes on offer are the ones your monitor and GPU list. Turn on GPU
+    scaling in the NVIDIA, AMD or Intel control panel for more 4:3 and 16:10
+    choices. With no monitor attached, an HDMI dummy plug or a virtual display
+    driver offers nearly any mode.
 - **One monitor.** VNC servers share the whole desktop. With two monitors, tell
   the server to share only the primary one (TightVNC: *Server → Display*), or
   everything shrinks.
@@ -203,6 +214,7 @@ client/              web app (served by the bridge)
   vendor/novnc/      noVNC 1.7 core (RFB protocol + decoders), MPL-2.0
 host/
   cadpad_bridge.py   static server + WebSocket↔TCP relay (aiohttp)
+  display.py         matches the Windows resolution to the iPad, restores it
   start.bat/.ps1     Windows launcher
 tests/
   gestures.test.mjs  gesture engine unit tests

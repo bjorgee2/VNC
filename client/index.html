@@ -98,6 +98,16 @@
       <label>Quality when still (0–9) <input name="quality" type="number" min="0" max="9" step="1"></label>
       <label>Quality while moving (0–9) <input name="navQuality" type="number" min="0" max="9" step="1"></label>
       <label>Compression (0–9) <input name="compression" type="number" min="0" max="9" step="1"></label>
+      <label class="check"><input name="matchResolution" type="checkbox"> Change the PC's resolution to fit this iPad</label>
+      <label>PC resolution
+        <select name="resolutionScale">
+          <option value="1">Largest text (lowest resolution)</option>
+          <option value="1.25">Larger text</option>
+          <option value="1.5">Balanced</option>
+          <option value="1.75">More room</option>
+          <option value="2">Most room (smallest text)</option>
+        </select>
+      </label>
     </fieldset>
 
     <fieldset>

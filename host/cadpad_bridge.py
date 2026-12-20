@@ -22,6 +22,8 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
+from display import DisplayManager
+
 log = logging.getLogger("cadpad")
 
 DEFAULT_ALLOW = [
@@ -35,6 +37,7 @@ TARGET = web.AppKey("target", tuple)
 CLIENT = web.AppKey("client_dir", Path)
 ALLOW = web.AppKey("allow", object)
 STATUS = web.AppKey("status", dict)
+DISPLAY = web.AppKey("display", DisplayManager)
 
 LOOPBACK_HINT = (
     "The VNC server accepted the connection and closed it immediately. "
@@ -112,6 +115,7 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
         # Pointer events are tiny; send them right away.
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     log.info("session start %s -> %s:%s", peer, host, port)
+    request.app[DISPLAY].session_started()
 
     status = request.app[STATUS]
     received = 0
@@ -159,6 +163,7 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
             await writer.wait_closed()
         except OSError:
             pass
+        request.app[DISPLAY].session_ended()
         log.info("session end %s (%d bytes from VNC in %.1fs)", peer, received,
                  time.monotonic() - started)
         if 0 < received < 512:
@@ -184,6 +189,20 @@ async def client_log(request: web.Request) -> web.Response:
     return web.Response(status=204)
 
 
+async def display_handler(request: web.Request) -> web.Response:
+    """The iPad asks for a desktop resolution matching its screen shape."""
+    try:
+        body = await request.json()
+        w, h = float(body["width"]), float(body["height"])
+        scale = float(body.get("scale", 1.5))
+    except (ValueError, KeyError, TypeError):
+        raise web.HTTPBadRequest(text="expected {width, height, scale}")
+    result = request.app[DISPLAY].request(w, h, scale)
+    if not result.get("ok"):
+        log.info("resolution matching skipped: %s", result.get("reason"))
+    return web.json_response(result)
+
+
 async def status_handler(request: web.Request) -> web.Response:
     """Last connection problem, so the iPad can show why it cannot connect."""
     return web.json_response(request.app[STATUS], headers={"Cache-Control": "no-store"})
@@ -194,15 +213,18 @@ async def index(request: web.Request) -> web.FileResponse:
 
 
 def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
-             allow: list[str] | None = DEFAULT_ALLOW) -> web.Application:
+             allow: list[str] | None = DEFAULT_ALLOW,
+             display: DisplayManager | None = None) -> web.Application:
     app = web.Application(middlewares=[allowlist_mw, no_cache_mw])
     app[TARGET] = target
     app[CLIENT] = client_dir
     app[ALLOW] = None if allow is None else [ipaddress.ip_network(a, strict=False) for a in allow]
     app[STATUS] = {}
+    app[DISPLAY] = display or DisplayManager(enabled=False)
     app.router.add_get("/websockify", websockify)
     app.router.add_get("/status", status_handler)
     app.router.add_post("/clientlog", client_log)
+    app.router.add_post("/display", display_handler)
     app.router.add_get("/", index)
     app.router.add_static("/", client_dir, show_index=False, follow_symlinks=False)
     return app
@@ -236,6 +258,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--allow-any", action="store_true", help="allow every client address (not recommended)")
     p.add_argument("--client-dir", type=Path, default=None,
                    help="folder containing the web app's index.html (found automatically)")
+    p.add_argument("--no-resize", action="store_true",
+                   help="never change the PC's display resolution to match the iPad")
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args(argv)
 
@@ -259,13 +283,17 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(2)
 
     allow = None if a.allow_any else (a.allow or DEFAULT_ALLOW)
-    app = make_app(parse_target(a.vnc), client_dir, allow)
+    display = DisplayManager(enabled=not a.no_resize)
+    app = make_app(parse_target(a.vnc), client_dir, allow, display)
 
     scheme = "https" if ssl_ctx else "http"
     print(f"\nCADPad bridge -> VNC at {a.vnc}")
     print("Open one of these on the iPad (Safari, then Share > Add to Home Screen):")
     for ip in local_addresses() or ["<this-pc-ip>"]:
         print(f"    {scheme}://{ip}:{a.port}/")
+    if display.available:
+        print("The display resolution follows the iPad while it is connected")
+        print("(restored afterwards; start with --no-resize to turn this off).")
     print("Press Ctrl+C to stop.\n")
     web.run_app(app, host=a.listen, port=a.port, ssl_context=ssl_ctx, print=None,
                 access_log=None)

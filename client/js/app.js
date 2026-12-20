@@ -59,6 +59,8 @@ const SETTINGS_DEFAULTS = {
     navQuality: 2,           // ... while orbiting / panning / zooming
     compression: 2,
     toolbarJson: '',         // custom toolbar override (JSON array)
+    matchResolution: true,   // ask the bridge to set the PC to the iPad's shape
+    resolutionScale: 1.5,    // PC pixels per iPad point: higher = more room, smaller UI
     ...Object.fromEntries(Object.entries(GESTURE_DEFAULTS).filter(([k]) => [
         'rotateSensitivity', 'panSensitivity', 'zoomStep', 'longPressMs',
         'fingerTap1', 'fingerTap2', 'fingerTap3', 'fingerLongPress', 'penLongPress',
@@ -619,6 +621,7 @@ $('#settings form').addEventListener('submit', (e) => {
     engine.setOptions(gestureOpts());
     if (rfb) { rfb.qualityLevel = +settings.quality; rfb.compressionLevel = +settings.compression; }
     if (!settings.showMarker) hideMarker();
+    if (connected) requestDisplay();
     renderRail();
     $('#settings').close();
 });
@@ -668,6 +671,7 @@ function connect() {
     rfb.addEventListener('connect', () => {
         connected = true;
         failures = 0;
+        requestDisplay(true);
         connectDlg.close();
         setStatus('');
         lastMask = 0;
@@ -708,6 +712,36 @@ function connect() {
     });
     rfb.addEventListener('desktopname', (e) => { document.title = `${e.detail.name} · CADPad`; });
 }
+
+// Ask the bridge to switch the PC's display to the mode that best fits this
+// iPad (shape + size). The bridge restores it after the iPad disconnects.
+let lastDisplayReq = '';
+async function requestDisplay(force = false) {
+    if (!settings.matchResolution || settings.url.trim()) return;
+    const r = stage.getBoundingClientRect();
+    const key = `${Math.round(r.width)}x${Math.round(r.height)}@${settings.resolutionScale}`;
+    if (!force && key === lastDisplayReq) return;
+    lastDisplayReq = key;
+    try {
+        const res = await fetch('display', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ width: r.width, height: r.height, scale: +settings.resolutionScale }),
+        });
+        const out = await res.json();
+        if (out.ok && out.changed) {
+            setStatus(`PC display set to ${out.mode.split('@')[0].replace('x', ' × ')}`);
+            setTimeout(() => { if (connected) setStatus(''); }, 2500);
+        } else if (!out.ok) {
+            console.info('Resolution matching:', out.reason);
+        }
+    } catch { /* older bridge without /display */ }
+}
+
+let displayTimer = 0;
+new ResizeObserver(() => {
+    clearTimeout(displayTimer);
+    if (connected) displayTimer = setTimeout(() => requestDisplay(), 1200);
+}).observe(document.querySelector('#stage'));
 
 // Ask the bridge why the last connection failed (VNC server down, loopback
 // connections refused, ...). Returns a message or ''.
