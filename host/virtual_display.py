@@ -308,22 +308,28 @@ class VirtualMonitorManager:
         self._remove_task: asyncio.Task | None = None
         self.last_error = ""
         self._probed: bool | None = None
+        self._probed_at = 0.0
 
     # -- availability --------------------------------------------------------
 
     def available(self) -> bool:
-        """Is the driver installed? (checked once, cheaply)"""
+        """Is the driver there? Checked again every 15 s while it isn't: it
+        can't be reached while Windows is in Remote Desktop, for example."""
         if not self.enabled:
             return False
-        if self._probed is None:
-            try:
-                d = self.driver_factory()
-                log.info("Parsec Virtual Display Driver found (version %s)", d.version())
-                d.close()
-                self._probed = True
-            except (DriverError, OSError) as e:
-                log.info("virtual monitor unavailable: %s", e)
-                self._probed = False
+        if self._probed or (self._probed is False and time.monotonic() - self._probed_at < 15):
+            return bool(self._probed)
+        was = self._probed
+        self._probed_at = time.monotonic()
+        try:
+            d = self.driver_factory()
+            log.info("Parsec Virtual Display Driver found (version %s)", d.version())
+            d.close()
+            self._probed = True
+        except (DriverError, OSError) as e:
+            if was is None:
+                log.info("virtual monitor unavailable for now: %s", e)
+            self._probed = False
         return self._probed
 
     # -- keep-alive ----------------------------------------------------------

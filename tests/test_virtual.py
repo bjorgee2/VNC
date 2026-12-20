@@ -165,6 +165,14 @@ class VirtualTest(unittest.IsolatedAsyncioTestCase):
         self.w.driver_ok = False
         self.assertFalse(self.vm.available())
 
+    def test_driver_found_later(self):
+        self.w.driver_ok = False                 # e.g. Windows is in Remote Desktop
+        self.assertFalse(self.vm.available())
+        self.w.driver_ok = True
+        self.assertFalse(self.vm.available())    # not re-checked straight away
+        self.vm._probed_at -= 20
+        self.assertTrue(self.vm.available())
+
     async def test_failure_cleans_up(self):
         self.w.apply = lambda mode, device=None: False
         r = await self.vm.ensure(1122, 820, 1.5)

@@ -551,7 +551,11 @@ def main(argv: list[str] | None = None) -> None:
         print("The display resolution follows the iPad while it is connected")
         print("(restored afterwards; start with --no-resize to turn this off).")
         if sys.platform == "win32" and not a.no_virtual:
-            print("Tip: run install-virtual-display.ps1 once for a dedicated iPad-sized monitor.")
+            if windows_util.session_state() != "console":
+                print("The virtual monitor driver can't be reached from Remote Desktop; it will be")
+                print("used once Windows is back on the PC's own screen.")
+            else:
+                print("Tip: run install-virtual-display.ps1 once for a dedicated iPad-sized monitor.")
     print("Press Ctrl+C to stop.\n")
     web.run_app(app, host=a.listen, port=a.port, ssl_context=ssl_ctx, print=None,
                 access_log=None)
