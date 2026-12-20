@@ -44,6 +44,12 @@ ALLOW = web.AppKey("allow", object)
 STATUS = web.AppKey("status", dict)
 DISPLAY = web.AppKey("display", DisplayManager)
 VIRTUAL = web.AppKey("virtual", VirtualMonitorManager)
+FIXES = web.AppKey("fixes", dict)   # automatic repairs: enabled + when last done
+
+# TightVNC sometimes sends its greeting and then hangs (typically after the
+# desktop moved to or from Remote Desktop). Restart it when that happens.
+STALL_SECONDS = 8
+RESTART_EVERY = 90
 
 LOOPBACK_HINT = (
     "The VNC server accepted the connection and closed it immediately. "
@@ -121,11 +127,13 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
         # Pointer events are tiny; send them right away.
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     log.info("session start %s -> %s:%s", peer, host, port)
+    await fix_session(request.app)
     request.app[DISPLAY].session_started()
     request.app[VIRTUAL].session_started()
 
     status = request.app[STATUS]
     received = 0
+    sent = 0
     head = bytearray()   # first bytes from the VNC server, for diagnostics
     started = time.monotonic()
 
@@ -150,13 +158,23 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
                 status.update(error=LOOPBACK_HINT, time=time.time())
             await ws.close()
 
+    async def watch_for_stall():
+        await asyncio.sleep(STALL_SECONDS)
+        if received == 12 and head.startswith(b"RFB ") and sent >= 12:
+            log.warning("the VNC server stopped answering after its greeting")
+            await restart_vnc(request.app)
+            await ws.close(code=1011, message=b"VNC server stalled")
+
     pump = asyncio.create_task(vnc_to_ws())
+    watchdog = asyncio.create_task(watch_for_stall())
     try:
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
+                sent += len(msg.data)
                 writer.write(msg.data)
                 await writer.drain()
             elif msg.type == WSMsgType.TEXT:
+                sent += len(msg.data)
                 writer.write(msg.data.encode("latin-1"))
                 await writer.drain()
             elif msg.type == WSMsgType.ERROR:
@@ -165,6 +183,7 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
         pass
     finally:
         pump.cancel()
+        watchdog.cancel()
         writer.close()
         try:
             await writer.wait_closed()
@@ -179,6 +198,42 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
             # types, failure reason...) so problems can be diagnosed.
             log.warning("VNC server sent only: %s", describe(bytes(head)))
     return ws
+
+
+async def restart_vnc(app: web.Application) -> None:
+    fixes = app[FIXES]
+    if not fixes.get("enabled") or time.monotonic() - fixes.get("vnc", -1e9) < RESTART_EVERY:
+        return
+    fixes["vnc"] = time.monotonic()
+    log.warning("restarting the VNC server's service...")
+    ok, out = await asyncio.to_thread(windows_util.restart_vnc_service)
+    (log.info if ok else log.warning)("VNC service restart %s: %s", "done" if ok else "failed", out)
+    if ok:
+        await asyncio.sleep(3)   # let it start listening before the iPad retries
+
+
+async def fix_session(app: web.Application) -> None:
+    """A Windows session left over from Remote Desktop is invisible to VNC:
+    put it back on the PC's own screen (signed in) when the iPad connects."""
+    if not app[FIXES].get("enabled"):
+        return
+    state = windows_util.session_state()
+    if state == "disconnected":
+        log.warning("Windows was left in a closed Remote Desktop session; moving it back to the PC's screen")
+        ok, out = await asyncio.to_thread(windows_util.move_session_to_console)
+        (log.info if ok else log.warning)("move to the PC's screen %s %s", "done" if ok else "failed:", out)
+        if ok:
+            await asyncio.sleep(2)
+    elif state == "remote":
+        log.warning("Windows is in use over Remote Desktop, so VNC only sees the sign-in screen")
+
+
+async def console_handler(request: web.Request) -> web.Response:
+    """Move Windows from Remote Desktop back to the PC's screen (the iPad asks)."""
+    log.info("iPad asks to move Windows back from Remote Desktop")
+    ok, out = await asyncio.to_thread(windows_util.move_session_to_console)
+    (log.info if ok else log.warning)("move to the PC's screen %s %s", "done" if ok else "failed:", out)
+    return web.json_response({"ok": ok, "reason": "" if ok else out})
 
 
 def describe(data: bytes) -> str:
@@ -216,6 +271,9 @@ async def display_handler(request: web.Request) -> web.Response:
     except (ValueError, KeyError, TypeError, AttributeError):
         raise web.HTTPBadRequest(text="expected {width, height, scale, mode, device?}")
     log.info("iPad asks for a %s screen for its %dx%d view", mode, w, h)
+    if windows_util.session_state() not in ("console", "unknown"):
+        log.info("Windows is not on the PC's screen (Remote Desktop); leaving the screens alone")
+        return web.json_response({"ok": False, "reason": "remote"})
     if windows_util.is_locked():
         log.info("PC is locked; the iPad screen will be set up after sign-in")
         return web.json_response({"ok": False, "reason": "locked"})
@@ -245,7 +303,10 @@ async def monitors_handler(request: web.Request) -> web.Response:
     """Where each monitor sits in the VNC picture, which one is virtual,
     and whether the PC is locked (the sign-in screen is on the primary)."""
     vm = request.app[VIRTUAL]
-    mons = request.app[DISPLAY].monitors()
+    session = windows_util.session_state()
+    # Over Remote Desktop, Windows reports the RDP window as the only monitor,
+    # which has nothing to do with the picture VNC sends.
+    mons = request.app[DISPLAY].monitors() if session in ("console", "unknown") else []
     sig = ", ".join(f"{m['device']} {m['w']}x{m['h']} at {m['ax']},{m['ay']}{' (main)' if m['primary'] else ''}"
                     for m in mons)
     if sig != request.app[STATUS].get("_monitors"):
@@ -255,6 +316,7 @@ async def monitors_handler(request: web.Request) -> web.Response:
         "monitors": mons,
         "virtual": vm.device,
         "locked": windows_util.is_locked(),
+        "session": session,
         "resize": request.app[DISPLAY].available,
         "virtualAvailable": vm.available(),
     }, headers={"Cache-Control": "no-store"})
@@ -300,12 +362,14 @@ async def _quiet_resets(app: web.Application) -> None:
 def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
              allow: list[str] | None = DEFAULT_ALLOW,
              display: DisplayManager | None = None,
-             virtual: VirtualMonitorManager | None = None) -> web.Application:
+             virtual: VirtualMonitorManager | None = None,
+             fixes: bool = False) -> web.Application:
     app = web.Application(middlewares=[allowlist_mw, no_cache_mw])
     app[TARGET] = target
     app[CLIENT] = client_dir
     app[ALLOW] = None if allow is None else [ipaddress.ip_network(a, strict=False) for a in allow]
     app[STATUS] = {}
+    app[FIXES] = {"enabled": fixes}
     app[DISPLAY] = display or DisplayManager(enabled=False)
     app[VIRTUAL] = virtual or VirtualMonitorManager(app[DISPLAY], enabled=False)
     app.on_startup.append(_quiet_resets)
@@ -315,6 +379,7 @@ def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
     app.router.add_post("/display", display_handler)
     app.router.add_get("/monitors", monitors_handler)
     app.router.add_post("/bringhere", bring_here_handler)
+    app.router.add_post("/console", console_handler)
     app.router.add_get("/", index)
     app.router.add_static("/", client_dir, show_index=False, follow_symlinks=False)
     return app
@@ -352,6 +417,8 @@ def main(argv: list[str] | None = None) -> None:
                    help="never change the PC's display resolution to match the iPad")
     p.add_argument("--no-virtual", action="store_true",
                    help="never create a virtual monitor for the iPad")
+    p.add_argument("--no-fixes", action="store_true",
+                   help="don't restart a stuck VNC service or move Windows back from Remote Desktop")
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args(argv)
 
@@ -378,7 +445,8 @@ def main(argv: list[str] | None = None) -> None:
     display = DisplayManager(enabled=not a.no_resize)
     virtual = VirtualMonitorManager(display, enabled=not a.no_virtual)
     atexit.register(virtual.shutdown)
-    app = make_app(parse_target(a.vnc), client_dir, allow, display, virtual)
+    app = make_app(parse_target(a.vnc), client_dir, allow, display, virtual,
+                   fixes=sys.platform == "win32" and not a.no_fixes)
 
     scheme = "https" if ssl_ctx else "http"
     print(f"\nCADPad bridge -> VNC at {a.vnc}")

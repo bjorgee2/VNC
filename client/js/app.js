@@ -277,7 +277,7 @@ const local = { s: 1, tx: 0, ty: 0, mode: false };
 // ---- monitors: with several screens, TightVNC sends one wide picture; show
 // one monitor of it at a time (a virtual iPad-sized one when there is one).
 
-const screens = { list: [], mapped: [], virtual: null, locked: false, focus: null, key: '', warned: '' };
+const screens = { list: [], mapped: [], virtual: null, locked: false, session: 'console', focus: null, key: '', warned: '' };
 
 function focusMonitor() {
     return screens.mapped.find((m) => m.device === screens.focus) || null;
@@ -378,9 +378,17 @@ async function refreshMonitors() {
         const r = await fetch('monitors', { cache: 'no-store' });
         const d = await r.json();
         const wasLocked = screens.locked;
+        const wasRemote = screens.session === 'remote';
         screens.list = d.monitors || [];
         screens.virtual = d.virtual || null;
         screens.locked = !!d.locked;
+        screens.session = d.session || 'console';
+        const remote = screens.session === 'remote';
+        if (remote && !wasRemote) { $('#rdp').hidden = false; diagInfo('Windows is in a Remote Desktop session'); }
+        if (!remote && wasRemote) {
+            $('#rdp').hidden = true;
+            if (pendingDisplay && !screens.locked) { pendingDisplay = false; requestDisplay(true); }
+        }
         if (!screens.locked && wasLocked) {
             $('#pinpad').hidden = true;
             screens.key = '';           // zoom back out
@@ -760,6 +768,19 @@ function buildNumpad() {
     $('#pinpad .wake').addEventListener('pointerdown', (e) => e.preventDefault());
     $('#pinpad .wake').addEventListener('click', () => sendCombo('Ctrl'));
     makeDraggable($('#pinpad'), $('#pinpad header'));
+
+    $('#rdp .close').addEventListener('click', () => togglePanel($('#rdp')));
+    $('#rdp .move').addEventListener('click', async () => {
+        setStatus('Bringing Windows back to the PC screen…');
+        try {
+            const r = await fetch('console', { method: 'POST' });
+            const out = await r.json();
+            if (out.ok) { $('#rdp').hidden = true; flash('Windows is back on the PC screen'); }
+            else { flash(`Could not move Windows: ${out.reason || 'unknown error'}`); diagInfo(`console move failed: ${out.reason}`); }
+        } catch (err) { flash(`Could not move Windows: ${err}`); }
+        setTimeout(refreshMonitors, 1500);
+    });
+    makeDraggable($('#rdp'), $('#rdp header'));
 }
 
 function makeDraggable(panel, handle) {
@@ -918,7 +939,8 @@ let lastDisplayReq = '';
 let pendingDisplay = false;
 async function requestDisplay(force = false) {
     if (settings.displayMode === 'off' || settings.url.trim()) return;
-    if (screens.locked) { pendingDisplay = true; return; }  // wait for sign-in
+    // Wait for sign-in, or for Windows to come back from Remote Desktop.
+    if (screens.locked || screens.session === 'remote') { pendingDisplay = true; return; }
     const r = stage.getBoundingClientRect();
     const device = settings.displayMode === 'resize' ? screens.focus : null;
     const key = `${Math.round(r.width)}x${Math.round(r.height)}@${settings.resolutionScale}/${settings.displayMode}/${device}`;
@@ -944,7 +966,7 @@ async function requestDisplay(force = false) {
             } else {
                 setStatus('');
             }
-        } else if (out.reason === 'locked') {
+        } else if (out.reason === 'locked' || out.reason === 'remote') {
             pendingDisplay = true;
             setStatus('');
         } else {

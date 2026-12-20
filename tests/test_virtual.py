@@ -24,6 +24,7 @@ class World:
         self.applied = []
         self.restarts = 0
         self.driver_ok = True
+        self.ping_fails = 0
 
     # display backend
     def monitors(self):
@@ -62,10 +63,15 @@ class World:
                 return len(world.virtual) - 1
 
             def remove(self, idx):
+                if idx >= len(world.virtual):
+                    raise vd.DriverError("no such display")
                 world.virtual.pop(idx)
 
             def update(self):
                 self.pings += 1
+                if world.ping_fails:
+                    world.ping_fails -= 1
+                    raise vd.DriverError("timed out")
 
             def close(self):
                 pass
@@ -124,6 +130,20 @@ class VirtualTest(unittest.IsolatedAsyncioTestCase):
         await self.vm.ensure(1122, 820, 1.5)
         await asyncio.sleep(0.35)
         self.assertGreaterEqual(self.vm.driver.pings, 2)
+
+    async def test_keepalive_survives_a_slow_call(self):
+        self.w.ping_fails = 2
+        await self.vm.ensure(1122, 820, 1.5)
+        await asyncio.sleep(0.6)
+        self.assertGreaterEqual(self.vm.driver.pings, 4)   # kept pinging after failures
+
+    async def test_vanished_monitor_is_added_again(self):
+        r1 = await self.vm.ensure(1122, 820, 1.5)
+        self.w.virtual.clear()                            # Windows dropped it
+        r2 = await self.vm.ensure(1122, 820, 1.5)
+        self.assertTrue(r2["ok"] and r2["created"], r2)
+        self.assertEqual(self.w.virtual, [r2["device"]])
+        self.assertEqual(r1["device"], r2["device"])
 
     async def test_removed_after_last_ipad_leaves(self):
         self.vm.session_started()

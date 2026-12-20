@@ -101,3 +101,69 @@ def move_app_to(rect: dict, exe: str = "sldworks.exe") -> str:
     u.GetWindowTextW(hwnd, title, 256)
     log.info("moved '%s' to the monitor at %s,%s", title.value, rect["x"], rect["y"])
     return title.value or "window"
+
+
+# ---------------------------------------------------------------------------
+# Remote Desktop: VNC only sees the PC's own screen (the "console"). After an
+# RDP session, Windows leaves the desktop in that session, not on the console,
+# so VNC shows the sign-in screen or stalls.
+# ---------------------------------------------------------------------------
+
+def session_state() -> str:
+    """'console' (on the PC's own screen), 'remote' (in use over Remote
+    Desktop), 'disconnected' (left over from Remote Desktop) or 'unknown'."""
+    if sys.platform != "win32":
+        return "console"
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        sid = ctypes.c_uint32(0)
+        if not k.ProcessIdToSessionId(k.GetCurrentProcessId(), ctypes.byref(sid)):
+            return "unknown"
+        if sid.value == k.WTSGetActiveConsoleSessionId():
+            return "console"
+        return "remote" if u.GetSystemMetrics(0x1000) else "disconnected"  # SM_REMOTESESSION
+    except (OSError, AttributeError):
+        return "unknown"
+
+
+def _run(cmd: list[str], timeout: float = 30) -> tuple[bool, str]:
+    import subprocess
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return r.returncode == 0, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+
+
+def move_session_to_console() -> tuple[bool, str]:
+    """Put this Windows session back on the PC's own screen, signed in (ends
+    a Remote Desktop connection to it). Needs the bridge to run as admin."""
+    if sys.platform != "win32":
+        return False, "not Windows"
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    sid = ctypes.c_uint32(0)
+    k.ProcessIdToSessionId(k.GetCurrentProcessId(), ctypes.byref(sid))
+    import os
+    tscon = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Sysnative", "tscon.exe")
+    if not os.path.exists(tscon):
+        tscon = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "tscon.exe")
+    return _run([tscon, str(sid.value), "/dest:console"])
+
+
+VNC_SERVICES = ("tvnserver", "uvnc_service", "vncserver")  # TightVNC, UltraVNC, RealVNC
+
+
+def restart_vnc_service() -> tuple[bool, str]:
+    """Restart the VNC server's Windows service (it can hang after the
+    desktop moves between Remote Desktop and the console)."""
+    if sys.platform != "win32":
+        return False, "not Windows"
+    for name in VNC_SERVICES:
+        found, _ = _run(["sc", "query", name], timeout=10)
+        if found:
+            ok, out = _run(["powershell", "-NoProfile", "-Command",
+                            f"Restart-Service -Name {name} -Force"], timeout=60)
+            return ok, f"{name}: {out or 'restarted'}"
+    return False, "no VNC service found"

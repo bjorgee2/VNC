@@ -219,6 +219,18 @@ To switch this off on the PC, start the bridge with `--no-virtual`.
   Options → View*), and CADPad has *Reverse pinch-zoom direction* in Settings.
   Flip either one.
 - **Wi-Fi.** Use 5 or 6 GHz, with the PC on Ethernet if possible.
+- **Locked PC.** The iPad pops up a PIN pad and zooms in on the sign-in box.
+  If the box isn't showing, tap *Wake*. For a password, use ⌨.
+- **Remote Desktop and VNC don't mix.** VNC only sees the PC's own screen.
+  While Windows is in a Remote Desktop session, the iPad offers *Bring Windows
+  here*, which ends Remote Desktop and leaves you signed in on the PC. If a
+  Remote Desktop session was closed but not signed out, the bridge brings
+  Windows back by itself when the iPad connects.
+- **Stuck at "Connecting…".** TightVNC sometimes greets and then stops
+  answering, usually after Remote Desktop was used. The bridge notices and
+  restarts the TightVNC service (at most every 90 seconds), and the iPad retries.
+  Start the bridge with `--no-fixes` to turn this and the Remote Desktop
+  handling off.
 
 ### Away from home
 

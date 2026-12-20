@@ -104,6 +104,63 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         r = await c.get("/")
         self.assertEqual(r.status, 403)
 
+    async def test_stalled_vnc_server_is_restarted(self):
+        # A server that greets and then never answers, like a hung TightVNC.
+        async def stall(reader, writer):
+            writer.write(b"RFB 003.008\n")
+            await writer.drain()
+            await reader.read(12)
+            await asyncio.sleep(2)
+
+        srv = await asyncio.start_server(stall, "127.0.0.1", 0)
+        self.addAsyncCleanup(srv.wait_closed)
+        self.addCleanup(srv.close)
+        port = srv.sockets[0].getsockname()[1]
+        restarts = []
+        saved = (cadpad_bridge.STALL_SECONDS, cadpad_bridge.windows_util.restart_vnc_service)
+        cadpad_bridge.STALL_SECONDS = 0.3
+        cadpad_bridge.windows_util.restart_vnc_service = lambda: (restarts.append(1), (True, "ok"))[1]
+        self.addCleanup(self._restore, saved)
+        app = cadpad_bridge.make_app(("127.0.0.1", port), fixes=True)
+        c = TestClient(TestServer(app))
+        await c.start_server()
+        self.addAsyncCleanup(c.close)
+        ws = await c.ws_connect("/websockify", protocols=("binary",))
+        self.assertEqual((await ws.receive()).data, b"RFB 003.008\n")
+        await ws.send_bytes(b"RFB 003.008\n")
+        msg = await asyncio.wait_for(ws.receive(), timeout=10)
+        self.assertIn(msg.type, (WSMsgType.CLOSE, WSMsgType.CLOSED))
+        self.assertEqual(restarts, [1])
+
+    def _restore(self, saved):
+        cadpad_bridge.STALL_SECONDS, cadpad_bridge.windows_util.restart_vnc_service = saved
+
+    async def test_healthy_server_is_not_restarted(self):
+        restarts = []
+        saved = (cadpad_bridge.STALL_SECONDS, cadpad_bridge.windows_util.restart_vnc_service)
+        cadpad_bridge.STALL_SECONDS = 0.3
+        cadpad_bridge.windows_util.restart_vnc_service = lambda: (restarts.append(1), (True, "ok"))[1]
+        self.addCleanup(self._restore, saved)
+        c = await self.client(fixes=True)
+        ws = await c.ws_connect("/websockify", protocols=("binary",))
+        await ws.receive()
+        await ws.send_bytes(b"hello there!")
+        self.assertEqual((await ws.receive()).data, b"HELLO THERE!")
+        await asyncio.sleep(0.6)
+        self.assertEqual(restarts, [])
+        await ws.close()
+
+    async def test_remote_desktop_hides_monitors(self):
+        saved = cadpad_bridge.windows_util.session_state
+        cadpad_bridge.windows_util.session_state = lambda: "remote"
+        self.addCleanup(setattr, cadpad_bridge.windows_util, "session_state", saved)
+        c = await self.client()
+        d = await (await c.get("/monitors")).json()
+        self.assertEqual(d["session"], "remote")
+        self.assertEqual(d["monitors"], [])
+        r = await c.post("/display", json={"width": 1000, "height": 700, "scale": 1, "mode": "virtual"})
+        self.assertEqual((await r.json())["reason"], "remote")
+
     def test_parse_target(self):
         self.assertEqual(cadpad_bridge.parse_target("localhost:5901"), ("localhost", 5901))
         self.assertEqual(cadpad_bridge.parse_target("[::1]:5900"), ("::1", 5900))

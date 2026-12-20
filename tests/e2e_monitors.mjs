@@ -103,6 +103,14 @@ try {
     await page.waitForSelector('#pinpad', { state: 'hidden', timeout: 2000 });
     assert.ok(!(await page.isVisible('#reset-zoom')), 'zoomed back out');
     console.log('ok  unlocked -> back to the iPad screen');
+
+    // Remote Desktop in use: the iPad offers to bring Windows back.
+    writeFileSync(lock + '.rdp', '1');
+    await page.waitForSelector('#rdp:not([hidden])', { timeout: 6000 });
+    await page.click('#rdp .move');
+    await page.waitForSelector('#rdp', { state: 'hidden', timeout: 6000 });
+    await page.waitForFunction(() => window.cadpad.toRemote(640, 410)?.x >= 1000, null, { timeout: 6000 });
+    console.log('ok  Remote Desktop prompt brings Windows back');
     console.log('\nall multi-monitor checks passed');
 } finally {
     if (browser) await browser.close();

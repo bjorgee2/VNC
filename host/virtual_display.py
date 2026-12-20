@@ -120,6 +120,7 @@ class ParsecVdd:
         k.CancelIoEx.argtypes = [ctypes.c_void_p, ctypes.POINTER(OVERLAPPED)]
         self.handle = self._open()
         self.lock = threading.Lock()
+        self._stuck: list = []
 
     def _open(self):
         s, k = self.sapi, self.k32
@@ -154,30 +155,40 @@ class ParsecVdd:
         finally:
             s.SetupDiDestroyDeviceInfoList(info)
 
-    def ioctl(self, code: int, data: bytes = b"") -> int:
+    def ioctl(self, code: int, data: bytes = b"", timeout_ms: int = 5000) -> int:
         k = self.k32
         inbuf = (ctypes.c_ubyte * 32)(*data[:32])
         out = ctypes.c_uint32(0)
         ov = OVERLAPPED()
         ov.hEvent = k.CreateEventW(None, 1, 0, None)
+        pending = False
         try:
             with self.lock:
                 ok = k.DeviceIoControl(self.handle, code, inbuf, 32, ctypes.byref(out), 4, None, ctypes.byref(ov))
-                if not ok and ctypes.get_last_error() != 997:  # ERROR_IO_PENDING
-                    raise DriverError(f"driver call {code:#x} failed (error {ctypes.get_last_error()})")
+                err = ctypes.get_last_error()
+                if not ok and err != 997:  # ERROR_IO_PENDING
+                    raise DriverError(f"driver call {code:#x} failed (error {err})")
                 done = ctypes.c_uint32(0)
-                if not k.GetOverlappedResultEx(self.handle, ctypes.byref(ov), ctypes.byref(done), 5000, 0):
+                if not k.GetOverlappedResultEx(self.handle, ctypes.byref(ov), ctypes.byref(done), timeout_ms, 0):
+                    err = ctypes.get_last_error()
                     k.CancelIoEx(self.handle, ctypes.byref(ov))
-                    raise DriverError(f"driver call {code:#x} timed out (error {ctypes.get_last_error()})")
+                    # The driver may write to `out` and `ov` until the cancel
+                    # completes; if it never does, keep them alive for good.
+                    if not k.GetOverlappedResultEx(self.handle, ctypes.byref(ov), ctypes.byref(done), 3000, 0) \
+                            and ctypes.get_last_error() == 258:  # WAIT_TIMEOUT
+                        pending = True
+                        self._stuck.append((inbuf, out, ov))
+                    raise DriverError(f"driver call {code:#x} timed out (error {err})")
             return out.value
         finally:
-            k.CloseHandle(ov.hEvent)
+            if not pending:
+                k.CloseHandle(ov.hEvent)
 
     def version(self) -> int:
         return self.ioctl(IOCTL_VERSION)
 
     def update(self):
-        self.ioctl(IOCTL_UPDATE)
+        self.ioctl(IOCTL_UPDATE, timeout_ms=1000)
 
     def add(self) -> int:
         idx = self.ioctl(IOCTL_ADD)
@@ -318,12 +329,22 @@ class VirtualMonitorManager:
     # -- keep-alive ----------------------------------------------------------
 
     def _ping_loop(self):
+        # The driver unplugs the monitor if these stop, so keep trying through
+        # a slow call (Windows can hold one up while it changes modes).
+        failing = False
         while not self._stop.wait(PING_INTERVAL):
-            try:
-                self.driver.update()
-            except (DriverError, OSError, AttributeError) as e:
-                log.warning("virtual monitor keep-alive failed: %s", e)
+            driver = self.driver
+            if driver is None:
                 return
+            try:
+                driver.update()
+                if failing:
+                    log.info("virtual monitor keep-alive working again")
+                failing = False
+            except (DriverError, OSError) as e:
+                if not failing:
+                    log.warning("virtual monitor keep-alive failed: %s (retrying)", e)
+                failing = True
 
     def _start_pinging(self):
         if self._pinger and self._pinger.is_alive():
@@ -395,6 +416,10 @@ class VirtualMonitorManager:
                 self.driver = None
             self.restarter()
             time.sleep(1.5)
+
+        if self.device is not None and self.device not in self._devices():
+            log.warning("virtual monitor %s disappeared; adding it again", self.device)
+            self._remove()
 
         created = False
         if self.device is None:

@@ -53,6 +53,10 @@ class FakeVM(VirtualMonitorManager):
 
 windows_util.is_locked = lambda: os.path.exists(lockfile)
 windows_util.move_app_to = lambda rect: moved.append(rect) or "SOLIDWORKS Premium"
+# Remote Desktop is "in use" while LOCKFILE.rdp exists; "Bring Windows here" ends it.
+rdp = lockfile + ".rdp"
+windows_util.session_state = lambda: "remote" if os.path.exists(rdp) else "console"
+windows_util.move_session_to_console = lambda: (os.remove(rdp), (True, ""))[1]
 display = DisplayManager(backend=Backend(), state_file=Path(lockfile + ".state"))
 vm = FakeVM(display)
 app = cadpad_bridge.make_app(("127.0.0.1", vnc_port), display=display, virtual=vm)
