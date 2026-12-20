@@ -71,7 +71,9 @@ try {
     // Screens picker: lists both + All, and "Bring SolidWorks here".
     await page.click('#rail button[data-ui="screens"]');
     const labels = await page.$$eval('#popover button', (bs) => bs.map((b) => b.textContent));
-    assert.deepEqual(labels, ['Main screen · 1000×1000', '● iPad screen · 600×900', 'All screens', 'Bring SolidWorks here']);
+    const k = Number(process.env.CADPAD_FAKE_SCALE || 1);
+    const sz = (w, h) => `${Math.trunc(w * k)}×${Math.trunc(h * k)}`;
+    assert.deepEqual(labels, [`Main screen · ${sz(1000, 1000)}`, `● iPad screen · ${sz(600, 900)}`, 'All screens', 'Bring SolidWorks here']);
     if (shots) await page.screenshot({ path: path.join(shots, 'screens-menu.png') });
     await page.click('#popover button:has-text("Bring SolidWorks here")');
     await page.waitForFunction(() => document.querySelector('#status').textContent.includes('Moved'));

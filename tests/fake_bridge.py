@@ -24,9 +24,12 @@ VIRT = {"device": "\\\\.\\DISPLAY9", "x": 1000, "y": 100, "w": 600, "h": 900, "p
 moved = []
 
 
+SCALE = float(os.environ.get("CADPAD_FAKE_SCALE", "1"))  # simulate display scaling
+
+
 class Backend:
     def monitors(self):
-        return [MAIN, VIRT]
+        return [{**m, **{k: int(m[k] * SCALE) for k in ("x", "y", "w", "h")}} for m in (MAIN, VIRT)]
 
     def current(self, device=None):
         return Mode(1000, 1000)

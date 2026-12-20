@@ -5,6 +5,6 @@
   "type": "module",
   "scripts": {
     "test": "node --test tests/gestures.test.mjs",
-    "e2e": "node tests/e2e.mjs && node tests/e2e_monitors.mjs"
+    "e2e": "node tests/e2e.mjs && node tests/e2e_monitors.mjs && CADPAD_FAKE_SCALE=1.5 node tests/e2e_monitors.mjs"
   }
 }

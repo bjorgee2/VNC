@@ -24,6 +24,13 @@ function report(level, args) {
     diag.timer = setTimeout(flushDiag, 250);
 }
 
+// Informational line for the bridge window (helps diagnose setups remotely).
+function diagInfo(msg) {
+    diag.queue.push({ level: 'info', msg });
+    clearTimeout(diag.timer);
+    diag.timer = setTimeout(flushDiag, 250);
+}
+
 function flushDiag() {
     const entries = diag.queue.splice(0);
     if (!entries.length) return;
@@ -268,20 +275,39 @@ const local = { s: 1, tx: 0, ty: 0, mode: false };
 // ---- monitors: with several screens, TightVNC sends one wide picture; show
 // one monitor of it at a time (a virtual iPad-sized one when there is one).
 
-const screens = { list: [], virtual: null, locked: false, focus: null, key: '' };
+const screens = { list: [], mapped: [], virtual: null, locked: false, focus: null, key: '', warned: '' };
 
 function focusMonitor() {
-    return screens.list.find((m) => m.device === screens.focus) || null;
+    return screens.mapped.find((m) => m.device === screens.focus) || null;
+}
+
+// Monitor rects in picture pixels. Windows reports physical pixels; if the VNC
+// server captures at a different scale (display scaling), scale the layout
+// uniformly as long as the overall shape matches.
+function mapMonitors() {
+    const c = canvas();
+    const list = screens.list;
+    screens.mapped = [];
+    if (!c || !c.width || list.length < 2) return false;
+    const W = Math.max(...list.map((m) => m.x + m.w));
+    const H = Math.max(...list.map((m) => m.y + m.h));
+    const kx = c.width / W, ky = c.height / H;
+    if (Math.abs(kx / ky - 1) > 0.02) {
+        const msg = `monitor layout ${W}x${H} does not match the VNC picture ${c.width}x${c.height}; showing all screens`;
+        if (screens.warned !== msg) { screens.warned = msg; diagInfo(msg); }
+        return false;
+    }
+    screens.mapped = list.map((m) => ({
+        ...m, x: Math.round(m.x * kx), y: Math.round(m.y * ky), w: Math.round(m.w * kx), h: Math.round(m.h * ky),
+    }));
+    const msg = `monitors fit the picture ${c.width}x${c.height} (scale ${kx.toFixed(3)})`;
+    if (screens.warned !== msg) { screens.warned = msg; diagInfo(msg); }
+    return true;
 }
 
 function chooseFocus() {
-    const c = canvas();
     const list = screens.list;
-    // Only crop when the monitor layout matches the picture we receive.
-    const fits = c && list.length > 1 &&
-        Math.max(...list.map((m) => m.x + m.w)) === c.width &&
-        Math.max(...list.map((m) => m.y + m.h)) === c.height;
-    if (!fits) return null;
+    if (!mapMonitors()) return null;
     const primary = list.find((m) => m.primary) || list[0];
     if (screens.locked) return primary.device;             // sign-in screen lives there
     const choice = settings.screenChoice;
@@ -335,7 +361,8 @@ function resetView() {
 function refreshLayout() {
     const c = canvas();
     screens.focus = chooseFocus();
-    const key = [c?.width, c?.height, c?.clientWidth, stage.clientWidth, stage.clientHeight, screens.focus].join();
+    const key = [c?.width, c?.height, c?.clientWidth, stage.clientWidth, stage.clientHeight, screens.focus,
+        screens.list.map((m) => `${m.device}:${m.x},${m.y},${m.w},${m.h}`).join('|'), screens.virtual].join();
     if (key !== screens.key) {
         screens.key = key;
         resetView();
@@ -803,6 +830,9 @@ function connect() {
     rfb.addEventListener('connect', () => {
         connected = true;
         failures = 0;
+        const c = canvas();
+        diagInfo(`connected: picture ${c?.width}x${c?.height}, iPad view ${stage.clientWidth}x${stage.clientHeight}, ` +
+            `screen mode ${settings.displayMode}`);
         refreshMonitors().then(() => requestDisplay(true));
         connectDlg.close();
         setStatus('');

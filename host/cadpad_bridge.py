@@ -140,7 +140,7 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
                 if len(head) < 512:
                     head.extend(data[:512 - len(head)])
                 if received > 4096 and status.get("error"):
-                    status.clear()  # pictures are flowing: we are connected
+                    status.pop("error", None)  # pictures are flowing: we are connected
                 await ws.send_bytes(data)
         except (ConnectionResetError, OSError):
             pass
@@ -191,7 +191,8 @@ async def client_log(request: web.Request) -> web.Response:
     try:
         body = await request.json()
         for entry in body.get("entries", [])[:20]:
-            log.warning("iPad %s: %s", str(entry.get("level", "log"))[:10], str(entry.get("msg", ""))[:500])
+            level = str(entry.get("level", "log"))[:10]
+            (log.info if level == "info" else log.warning)("iPad %s: %s", level, str(entry.get("msg", ""))[:500])
     except (ValueError, AttributeError):
         pass
     return web.Response(status=204)
@@ -236,8 +237,14 @@ async def monitors_handler(request: web.Request) -> web.Response:
     """Where each monitor sits in the VNC picture, which one is virtual,
     and whether the PC is locked (the sign-in screen is on the primary)."""
     vm = request.app[VIRTUAL]
+    mons = request.app[DISPLAY].monitors()
+    sig = ", ".join(f"{m['device']} {m['w']}x{m['h']} at {m['ax']},{m['ay']}{' (main)' if m['primary'] else ''}"
+                    for m in mons)
+    if sig != request.app[STATUS].get("_monitors"):
+        request.app[STATUS]["_monitors"] = sig
+        log.info("monitors: %s", sig or "none reported")
     return web.json_response({
-        "monitors": request.app[DISPLAY].monitors(),
+        "monitors": mons,
         "virtual": vm.device,
         "locked": windows_util.is_locked(),
         "resize": request.app[DISPLAY].available,
@@ -261,11 +268,25 @@ async def bring_here_handler(request: web.Request) -> web.Response:
 
 async def status_handler(request: web.Request) -> web.Response:
     """Last connection problem, so the iPad can show why it cannot connect."""
-    return web.json_response(request.app[STATUS], headers={"Cache-Control": "no-store"})
+    st = {k: v for k, v in request.app[STATUS].items() if not k.startswith("_")}
+    return web.json_response(st, headers={"Cache-Control": "no-store"})
 
 
 async def index(request: web.Request) -> web.FileResponse:
     return web.FileResponse(request.app[CLIENT] / "index.html")
+
+
+async def _quiet_resets(app: web.Application) -> None:
+    """On Windows, asyncio prints a long traceback whenever a client drops a
+    connection abruptly (e.g. the iPad switches apps). It is harmless; hide it."""
+    loop = asyncio.get_running_loop()
+
+    def handler(loop, context):
+        if isinstance(context.get("exception"), (ConnectionResetError, ConnectionAbortedError)):
+            return
+        loop.default_exception_handler(context)
+
+    loop.set_exception_handler(handler)
 
 
 def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
@@ -279,6 +300,7 @@ def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
     app[STATUS] = {}
     app[DISPLAY] = display or DisplayManager(enabled=False)
     app[VIRTUAL] = virtual or VirtualMonitorManager(app[DISPLAY], enabled=False)
+    app.on_startup.append(_quiet_resets)
     app.router.add_get("/websockify", websockify)
     app.router.add_get("/status", status_handler)
     app.router.add_post("/clientlog", client_log)
