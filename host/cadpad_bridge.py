@@ -215,10 +215,18 @@ async def display_handler(request: web.Request) -> web.Response:
             raise TypeError
     except (ValueError, KeyError, TypeError, AttributeError):
         raise web.HTTPBadRequest(text="expected {width, height, scale, mode, device?}")
+    log.info("iPad asks for a %s screen for its %dx%d view", mode, w, h)
+    if windows_util.is_locked():
+        log.info("PC is locked; the iPad screen will be set up after sign-in")
+        return web.json_response({"ok": False, "reason": "locked"})
     if mode == "virtual":
         vm = request.app[VIRTUAL]
         if vm.available():
-            result = await vm.ensure(w, h, scale)
+            try:
+                result = await asyncio.wait_for(vm.ensure(w, h, scale), timeout=60)
+            except asyncio.TimeoutError:
+                log.warning("virtual monitor setup timed out; using a real monitor instead")
+                result = {"ok": False}
             if result.get("ok"):
                 return web.json_response(result)
             device = None  # fall back to the primary monitor

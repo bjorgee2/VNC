@@ -34,8 +34,10 @@ function diagInfo(msg) {
 function flushDiag() {
     const entries = diag.queue.splice(0);
     if (!entries.length) return;
+    // No `keepalive`: Safari's keepalive POSTs leave stray bytes on the
+    // connection, which broke the requests that followed.
     fetch('clientlog', {
-        method: 'POST', keepalive: true,
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ entries, ua: navigator.userAgent }),
     }).catch(() => {});
@@ -379,8 +381,12 @@ async function refreshMonitors() {
         screens.list = d.monitors || [];
         screens.virtual = d.virtual || null;
         screens.locked = !!d.locked;
-        if (screens.locked && !wasLocked && screens.list.length > 1) {
-            flash('PC is locked: showing the main screen so you can sign in');
+        if (screens.locked && !wasLocked) {
+            flash('PC is locked: sign in with your PIN (⌨ for the keyboard)');
+        }
+        if (!screens.locked && wasLocked && pendingDisplay) {
+            pendingDisplay = false;
+            requestDisplay(true);   // signed in: now make the iPad screen
         }
     } catch { /* older bridge */ }
     refreshLayout();
@@ -878,8 +884,10 @@ function connect() {
 // Ask the bridge to switch the PC's display to the mode that best fits this
 // iPad (shape + size). The bridge restores it after the iPad disconnects.
 let lastDisplayReq = '';
+let pendingDisplay = false;
 async function requestDisplay(force = false) {
     if (settings.displayMode === 'off' || settings.url.trim()) return;
+    if (screens.locked) { pendingDisplay = true; return; }  // wait for sign-in
     const r = stage.getBoundingClientRect();
     const device = settings.displayMode === 'resize' ? screens.focus : null;
     const key = `${Math.round(r.width)}x${Math.round(r.height)}@${settings.resolutionScale}/${settings.displayMode}/${device}`;
@@ -905,11 +913,17 @@ async function requestDisplay(force = false) {
             } else {
                 setStatus('');
             }
+        } else if (out.reason === 'locked') {
+            pendingDisplay = true;
+            setStatus('');
         } else {
             setStatus('');
-            console.info('Screen matching:', out.reason);
+            diagInfo(`screen matching: ${out.reason}`);
         }
-    } catch { setStatus(''); /* older bridge without /display */ }
+    } catch (err) {
+        setStatus('');
+        diagInfo(`screen request failed: ${err}`);
+    }
     // The desktop changes size: pick up the new monitor layout.
     for (const ms of [600, 1500, 3000]) setTimeout(refreshMonitors, ms);
 }
