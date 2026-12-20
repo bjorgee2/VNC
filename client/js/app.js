@@ -399,12 +399,15 @@ function refreshLayout() {
 
 // While Remote Desktop has Windows, VNC can't connect at all, so ask the
 // bridge directly instead of waiting for a picture.
+// Windows is in Remote Desktop (open, or closed without signing out).
+const awayFromPC = (session) => session === 'remote' || session === 'disconnected';
+
 async function checkSession() {
     if (settings.url.trim()) return;
     try {
         const d = await (await fetch('monitors', { cache: 'no-store' })).json();
-        if (d.session === 'remote') {
-            screens.session = 'remote';
+        if (awayFromPC(d.session)) {
+            screens.session = d.session;
             $('#rdp').hidden = false;
             setStatus('Windows is in Remote Desktop: tap “Bring Windows here”', 'warn');
         }
@@ -417,12 +420,12 @@ async function refreshMonitors() {
         const r = await fetch('monitors', { cache: 'no-store' });
         const d = await r.json();
         const wasLocked = screens.locked;
-        const wasRemote = screens.session === 'remote';
+        const wasRemote = awayFromPC(screens.session);
         screens.list = d.monitors || [];
         screens.virtual = d.virtual || null;
         screens.locked = !!d.locked;
         screens.session = d.session || 'console';
-        const remote = screens.session === 'remote';
+        const remote = awayFromPC(screens.session);
         if (remote && !wasRemote) { $('#rdp').hidden = false; diagInfo('Windows is in a Remote Desktop session'); }
         if (!remote && wasRemote) {
             $('#rdp').hidden = true;
@@ -990,7 +993,7 @@ let pendingDisplay = false;
 async function requestDisplay(force = false) {
     if (settings.displayMode === 'off' || settings.url.trim()) return;
     // Wait for sign-in, or for Windows to come back from Remote Desktop.
-    if (screens.locked || screens.session === 'remote') { pendingDisplay = true; return; }
+    if (screens.locked || awayFromPC(screens.session)) { pendingDisplay = true; return; }
     const r = stage.getBoundingClientRect();
     const device = settings.displayMode === 'resize' ? screens.focus : null;
     const key = `${Math.round(r.width)}x${Math.round(r.height)}@${settings.resolutionScale}/${settings.displayMode}/${device}`;
