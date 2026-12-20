@@ -106,6 +106,13 @@ try {
     const encs = since(n, 'encodings');
     assert.ok(encs.length >= 1, 'quality lowered while orbiting');
     console.log('ok  finger drag -> middle-button orbit,', orbit.length, 'pointer msgs,', encs.length, 'quality switches');
+    const jpeg = (e) => e.v.filter((v) => v >= -32 && v <= -23);
+    assert.deepEqual(jpeg(encs[0]), [-32 + 2], 'JPEG quality 2 while moving');
+    await sleep(500);
+    const after = since(n, 'encodings').at(-1);
+    assert.deepEqual(jpeg(after), [], 'lossless when still');
+    assert.ok(since(n, 'refresh').length >= 1, 'full refresh when still');
+    console.log('ok  lossless + full refresh once still');
 
     // 5. Two-finger drag = Ctrl + middle pan.
     await sleep(400);

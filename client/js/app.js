@@ -65,6 +65,7 @@ const SETTINGS_DEFAULTS = {
     cmdAsCtrl: true,         // ⌘ on a hardware keyboard sends Ctrl
     reverseZoom: false,      // flip pinch direction if it feels backwards
     quality: 6,              // JPEG quality 0-9 while idle
+    lossless: true,          // ... or no JPEG at all once still: sharpest text
     navQuality: 2,           // ... while orbiting / panning / zooming
     compression: 2,
     toolbarJson: '',         // custom toolbar override (JSON array)
@@ -254,7 +255,31 @@ function wheel(x, y, notches, raw) {
     }
 }
 
-// Lower JPEG quality while navigating so orbiting stays fluid.
+// Picture quality: low JPEG quality while navigating so orbiting stays
+// fluid; when still, lossless (or the "still" JPEG quality), and the shown
+// area is sent again in full, since the VNC server only resends what changes.
+let lossless = false;
+const sendEncodings = RFB.messages.clientEncodings;
+RFB.messages.clientEncodings = (sock, encs) =>
+    // Without a JPEG quality level, Tight encoding is lossless.
+    sendEncodings(sock, lossless ? encs.filter((e) => e < -32 || e > -23) : encs);
+
+function setPictureMode(moving) {
+    if (!rfb || !connected) return;
+    lossless = !moving && !!settings.lossless;
+    rfb._qualityLevel = +(moving ? settings.navQuality : settings.quality);
+    rfb._sendEncodings();
+    if (!moving) refreshPicture();
+}
+
+// Ask for the shown monitor (or the whole picture) again, not just changes.
+function refreshPicture() {
+    const c = canvas();
+    if (!rfb || !connected || !c || !c.width) return;
+    const m = focusMonitor() || { x: 0, y: 0, w: c.width, h: c.height };
+    RFB.messages.fbUpdateRequest(rfb._sock, false, m.x, m.y, m.w, m.h);
+}
+
 let navCount = 0;
 let navRestore = null;
 function nav(active) {
@@ -262,9 +287,9 @@ function nav(active) {
     navCount = Math.max(0, navCount + (active ? 1 : -1));
     clearTimeout(navRestore);
     if (navCount > 0) {
-        if (rfb.qualityLevel !== settings.navQuality) rfb.qualityLevel = +settings.navQuality;
+        if (active && navCount === 1) setPictureMode(true);
     } else {
-        navRestore = setTimeout(() => { if (rfb) rfb.qualityLevel = +settings.quality; }, 300);
+        navRestore = setTimeout(() => setPictureMode(false), 300);
     }
 }
 
@@ -836,7 +861,7 @@ $('#settings form').addEventListener('submit', (e) => {
     }
     saveSettings();
     engine.setOptions(gestureOpts());
-    if (rfb) { rfb.qualityLevel = +settings.quality; rfb.compressionLevel = +settings.compression; }
+    if (rfb) { rfb.compressionLevel = +settings.compression; setPictureMode(false); }
     if (!settings.showMarker) hideMarker();
     if (connected) requestDisplay();
     renderRail();
@@ -877,7 +902,10 @@ function connect() {
         credentials: settings.password ? { password: settings.password } : undefined,
         wsProtocols: ['binary'],
     });
-    rfb.scaleViewport = true;
+    // Draw the picture at its own size and scale it with #view's transform:
+    // letting noVNC shrink it first, then zooming into one monitor, blurs it.
+    rfb.scaleViewport = false;
+    screenEl.style.overflow = 'hidden';
     rfb.clipViewport = false;
     rfb.resizeSession = false;
     rfb.focusOnClick = false;
@@ -892,6 +920,7 @@ function connect() {
         diagInfo(`connected: picture ${c?.width}x${c?.height}, iPad view ${stage.clientWidth}x${stage.clientHeight}, ` +
             `screen mode ${settings.displayMode}`);
         refreshMonitors().then(() => requestDisplay(true));
+        setPictureMode(false);
         connectDlg.close();
         setStatus('');
         lastMask = 0;
@@ -905,9 +934,9 @@ function connect() {
         } else {
             failures++;
             setStatus('Connection lost, retrying…', 'warn');
-            explainFailure().then((why) => {
+            explainFailure().then(({ why, fatal }) => {
                 if (userDisconnected) return;
-                if (why && failures >= 2) {
+                if (fatal && failures >= 2) {
                     // A known setup problem: stop hammering and say what to fix.
                     userDisconnected = true;
                     setStatus('');
@@ -989,16 +1018,20 @@ new ResizeObserver(() => {
 
 // Ask the bridge why the last connection failed (VNC server down, loopback
 // connections refused, ...). Returns a message or ''.
+// `fatal` means a setup problem the bridge diagnosed: stop retrying and show
+// it. Anything else (a dropped connection, the VNC server restarting) is
+// retried for as long as it takes.
 async function explainFailure() {
-    if (settings.url.trim()) return diag.lastError ? `Connection failed: ${diag.lastError}` : '';
+    const generic = { why: diag.lastError ? `Connection failed: ${diag.lastError}` : '', fatal: false };
+    if (settings.url.trim()) return generic;
     try {
         const r = await fetch('status', { cache: 'no-store' });
         const st = await r.json();
-        if (st.error && Date.now() / 1000 - st.time < 30) return st.error;
+        if (st.error && Date.now() / 1000 - st.time < 30) return { why: st.error, fatal: !st.transient };
     } catch { /* bridge unreachable */
-        return 'Cannot reach the CADPad bridge on the PC. Is start.bat still running?';
+        return { why: 'Cannot reach the CADPad bridge on the PC. Is start.bat still running?', fatal: false };
     }
-    return diag.lastError ? `Connection failed: ${diag.lastError}` : '';
+    return generic;
 }
 
 function disconnect() {

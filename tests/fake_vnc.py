@@ -83,6 +83,7 @@ async def handle(reader, writer, log):
             elif mt == 3:
                 inc, x, y, w, h = struct.unpack(">BHHHH", await reader.readexactly(9))
                 if not inc:
+                    emit({"t": "refresh", "r": [x, y, w, h]})
                     writer.write(struct.pack(">xxH", 1) + struct.pack(">HHHHi", 0, 0, W, H, 0) + fb)
                     await writer.drain()
             elif mt == 4:

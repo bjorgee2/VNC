@@ -118,7 +118,9 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
         msg = (f"Cannot reach the VNC server at {host}:{port} ({e}). "
                "Is TightVNC running, and on that port?")
         log.error(msg)
-        request.app[STATUS].update(error=msg, time=time.time())
+        # Right after we restarted it, the VNC server is expected to be away.
+        restarting = time.monotonic() - request.app[FIXES].get("vnc", -1e9) < 60
+        request.app[STATUS].update(error=msg, transient=restarting, time=time.time())
         await ws.close(code=1011, message=b"VNC server unreachable")
         return ws
 
@@ -149,13 +151,14 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
                     head.extend(data[:512 - len(head)])
                 if received > 4096 and status.get("error"):
                     status.pop("error", None)  # pictures are flowing: we are connected
+                    status.pop("transient", None)
                 await ws.send_bytes(data)
         except (ConnectionResetError, OSError):
             pass
         finally:
             if received == 0 and not ws.closed:
                 log.error(LOOPBACK_HINT)
-                status.update(error=LOOPBACK_HINT, time=time.time())
+                status.update(error=LOOPBACK_HINT, transient=False, time=time.time())
             await ws.close()
 
     async def watch_for_stall():
@@ -206,6 +209,8 @@ async def restart_vnc(app: web.Application) -> None:
         return
     fixes["vnc"] = time.monotonic()
     log.warning("restarting the VNC server's service...")
+    app[STATUS].update(error="The VNC server stopped answering; restarting it",
+                       transient=True, time=time.time())
     ok, out = await asyncio.to_thread(windows_util.restart_vnc_service)
     (log.info if ok else log.warning)("VNC service restart %s: %s", "done" if ok else "failed", out)
     if ok:

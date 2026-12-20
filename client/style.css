@@ -50,6 +50,7 @@ body[data-rail="right"] #stage {
 
 #view { position: absolute; inset: 0; transform-origin: 0 0; will-change: transform; }
 #screen { width: 100%; height: 100%; }
+#screen canvas { flex: none; }
 
 #overlay {
   position: absolute;

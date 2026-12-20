@@ -212,9 +212,10 @@ To switch this off on the PC, start the bridge with `--no-virtual`.
     driver offers nearly any mode.
 - **Several monitors.** TightVNC sends all of them as one wide picture, and the
   iPad shows one at a time (see 🖥 Screens above).
-- **Picture quality.** CADPad drops JPEG quality while you orbit, pan or zoom,
-  then sharpens it again when you stop. Tune both levels in Settings. On a slow
-  network, lower "Quality when still".
+- **Picture quality.** CADPad drops JPEG quality while you orbit, pan or zoom.
+  When you stop, it switches to lossless and asks for the whole screen again,
+  so text is as sharp as on the PC. On a slow network, turn off *Lossless when
+  still* in Settings and use "Quality when still" instead.
 - **Zoom direction backwards?** SolidWorks lets you reverse wheel zoom (*Tools →
   Options → View*), and CADPad has *Reverse pinch-zoom direction* in Settings.
   Flip either one.
