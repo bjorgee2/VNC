@@ -229,6 +229,10 @@ To switch this off on the PC, start the bridge with `--no-virtual`.
   (which tends to hang after the switch). Close the Remote Desktop app rather
   than leaving it in the background, or it may reconnect and take Windows away
   again.
+- **Bridge window.** Clicking inside a Windows console window used to freeze
+  the bridge (Windows' "QuickEdit" selection), leaving the iPad at
+  "Connecting…". The bridge now turns that off for its window. If an old copy
+  freezes, click the window and press Esc.
 - **PC log on the iPad.** Tap *PC log* in the connect screen or in Settings to
   read the bridge window from the iPad, without Remote Desktop.
 - **Stuck at "Connecting…".** TightVNC sometimes greets and then stops

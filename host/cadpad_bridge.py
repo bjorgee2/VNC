@@ -17,6 +17,8 @@ import atexit
 import ctypes
 import ipaddress
 import logging
+import logging.handlers
+import queue
 import socket
 import ssl
 import sys
@@ -429,6 +431,47 @@ def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
     return app
 
 
+def setup_logging(verbose: bool) -> None:
+    """Log to the console from a separate thread: if the console window stops
+    accepting output, the bridge itself must not freeze."""
+    console = logging.StreamHandler()
+    console.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
+    q: queue.Queue = queue.Queue(10000)
+    listener = logging.handlers.QueueListener(q, console)
+    listener.start()
+    atexit.register(listener.stop)
+
+    class DropWhenFull(logging.handlers.QueueHandler):
+        def enqueue(self, record):
+            try:
+                self.queue.put_nowait(record)
+            except queue.Full:
+                pass
+
+    root = logging.getLogger()
+    root.handlers[:] = [DropWhenFull(q)]
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+
+
+def no_quick_edit() -> None:
+    """Clicking in a Windows console window starts a text selection
+    ("QuickEdit") that freezes every program printing to it, which froze the
+    bridge with the iPad stuck at "Connecting...". Turn it off for this window."""
+    if sys.platform != "win32":
+        return
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.GetStdHandle.restype = ctypes.c_void_p
+        h = k.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        mode = ctypes.c_uint32(0)
+        if k.GetConsoleMode(ctypes.c_void_p(h), ctypes.byref(mode)):
+            ENABLE_QUICK_EDIT, ENABLE_EXTENDED_FLAGS = 0x40, 0x80
+            k.SetConsoleMode(ctypes.c_void_p(h), (mode.value & ~ENABLE_QUICK_EDIT) | ENABLE_EXTENDED_FLAGS)
+    except (OSError, AttributeError):
+        pass
+
+
 def local_addresses() -> list[str]:
     addrs = set()
     try:
@@ -466,9 +509,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args(argv)
 
-    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
-    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+    setup_logging(a.verbose)
+    no_quick_edit()
 
     ssl_ctx = None
     if a.cert:

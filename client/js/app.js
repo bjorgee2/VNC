@@ -402,16 +402,28 @@ function refreshLayout() {
 // Windows is in Remote Desktop (open, or closed without signing out).
 const awayFromPC = (session) => session === 'remote' || session === 'disconnected';
 
+// Never wait forever: after 20 s without a picture, find out why and retry.
+let connectWatch = 0;
+async function connectTimedOut() {
+    if (connected || userDisconnected || !rfb) return;
+    diagInfo('connecting took more than 20 s; retrying');
+    try { rfb.disconnect(); } catch { /* the disconnect handler retries */ }
+}
+
 async function checkSession() {
     if (settings.url.trim()) return;
     try {
-        const d = await (await fetch('monitors', { cache: 'no-store' })).json();
+        const d = await (await fetch('monitors', { cache: 'no-store', signal: AbortSignal.timeout(5000) })).json();
         if (awayFromPC(d.session)) {
             screens.session = d.session;
             $('#rdp').hidden = false;
             setStatus('Windows is in Remote Desktop: tap “Bring Windows here”', 'warn');
         }
-    } catch { /* bridge unreachable: the connection error says so */ }
+    } catch (err) {
+        if (err?.name === 'TimeoutError') {
+            setStatus('The bridge on the PC isn\u2019t answering. Is its window frozen? Click it and press Esc.', 'warn');
+        }
+    }
 }
 
 async function refreshMonitors() {
@@ -920,6 +932,8 @@ function connect() {
     screenEl.replaceChildren();
     setStatus('Connecting…');
     checkSession();
+    clearTimeout(connectWatch);
+    connectWatch = setTimeout(connectTimedOut, 20000);
     const url = settings.url.trim() || defaultUrl();
     rfb = new RFB(screenEl, url, {
         credentials: settings.password ? { password: settings.password } : undefined,
@@ -938,6 +952,7 @@ function connect() {
 
     rfb.addEventListener('connect', () => {
         connected = true;
+        clearTimeout(connectWatch);
         failures = 0;
         const c = canvas();
         diagInfo(`connected: picture ${c?.width}x${c?.height}, iPad view ${stage.clientWidth}x${stage.clientHeight}, ` +
@@ -1049,7 +1064,7 @@ async function explainFailure() {
     const generic = { why: diag.lastError ? `Connection failed: ${diag.lastError}` : '', fatal: false };
     if (settings.url.trim()) return generic;
     try {
-        const r = await fetch('status', { cache: 'no-store' });
+        const r = await fetch('status', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
         const st = await r.json();
         if (st.error && Date.now() / 1000 - st.time < 30) return { why: st.error, fatal: !st.transient };
     } catch { /* bridge unreachable */
