@@ -71,6 +71,34 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         msg = await ws.receive()
         self.assertIn(msg.type, (WSMsgType.CLOSE, WSMsgType.CLOSED))
 
+    async def test_reports_immediate_close_as_loopback_problem(self):
+        # TightVNC with "Allow loopback connections" off: accept, then close.
+        async def slam(reader, writer):
+            writer.close()
+
+        srv = await asyncio.start_server(slam, "127.0.0.1", 0)
+        self.addAsyncCleanup(srv.wait_closed)
+        self.addCleanup(srv.close)
+        app = cadpad_bridge.make_app(("127.0.0.1", srv.sockets[0].getsockname()[1]))
+        c = TestClient(TestServer(app))
+        await c.start_server()
+        self.addAsyncCleanup(c.close)
+        self.assertEqual(await (await c.get("/status")).json(), {})
+        ws = await c.ws_connect("/websockify")
+        msg = await ws.receive()
+        self.assertIn(msg.type, (WSMsgType.CLOSE, WSMsgType.CLOSED))
+        st = await (await c.get("/status")).json()
+        self.assertIn("Allow loopback connections", st["error"])
+
+    async def test_unreachable_is_reported(self):
+        self.tcp.close()
+        await self.tcp.wait_closed()
+        c = await self.client()
+        ws = await c.ws_connect("/websockify")
+        await ws.receive()
+        st = await (await c.get("/status")).json()
+        self.assertIn("Cannot reach the VNC server", st["error"])
+
     async def test_allowlist_refuses_other_networks(self):
         c = await self.client(allow=["10.0.0.0/8"])
         r = await c.get("/")

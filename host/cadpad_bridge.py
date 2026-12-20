@@ -17,6 +17,7 @@ import ipaddress
 import logging
 import socket
 import ssl
+import time
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
@@ -33,6 +34,14 @@ DEFAULT_ALLOW = [
 TARGET = web.AppKey("target", tuple)
 CLIENT = web.AppKey("client_dir", Path)
 ALLOW = web.AppKey("allow", object)
+STATUS = web.AppKey("status", dict)
+
+LOOPBACK_HINT = (
+    "The VNC server accepted the connection and closed it immediately. "
+    "TightVNC does this when loopback connections are not allowed: open "
+    "TightVNC Service Configuration > Access Control and tick "
+    "'Allow loopback connections', then Apply."
+)
 
 HERE = Path(__file__).resolve().parent
 
@@ -91,7 +100,10 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=5)
     except (OSError, asyncio.TimeoutError) as e:
-        log.error("cannot reach VNC server at %s:%s: %s", host, port, e)
+        msg = (f"Cannot reach the VNC server at {host}:{port} ({e}). "
+               "Is TightVNC running, and on that port?")
+        log.error(msg)
+        request.app[STATUS].update(error=msg, time=time.time())
         await ws.close(code=1011, message=b"VNC server unreachable")
         return ws
 
@@ -101,16 +113,27 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     log.info("session start %s -> %s:%s", peer, host, port)
 
+    status = request.app[STATUS]
+    received = 0
+    started = time.monotonic()
+
     async def vnc_to_ws():
+        nonlocal received
         try:
             while True:
                 data = await reader.read(256 * 1024)
                 if not data:
                     break
+                received += len(data)
+                if received > 4096 and status.get("error"):
+                    status.clear()  # pictures are flowing: we are connected
                 await ws.send_bytes(data)
         except (ConnectionResetError, OSError):
             pass
         finally:
+            if received == 0 and not ws.closed:
+                log.error(LOOPBACK_HINT)
+                status.update(error=LOOPBACK_HINT, time=time.time())
             await ws.close()
 
     pump = asyncio.create_task(vnc_to_ws())
@@ -133,8 +156,14 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
             await writer.wait_closed()
         except OSError:
             pass
-        log.info("session end %s", peer)
+        log.info("session end %s (%d bytes from VNC in %.1fs)", peer, received,
+                 time.monotonic() - started)
     return ws
+
+
+async def status_handler(request: web.Request) -> web.Response:
+    """Last connection problem, so the iPad can show why it cannot connect."""
+    return web.json_response(request.app[STATUS], headers={"Cache-Control": "no-store"})
 
 
 async def index(request: web.Request) -> web.FileResponse:
@@ -147,7 +176,9 @@ def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
     app[TARGET] = target
     app[CLIENT] = client_dir
     app[ALLOW] = None if allow is None else [ipaddress.ip_network(a, strict=False) for a in allow]
+    app[STATUS] = {}
     app.router.add_get("/websockify", websockify)
+    app.router.add_get("/status", status_handler)
     app.router.add_get("/", index)
     app.router.add_static("/", client_dir, show_index=False, follow_symlinks=False)
     return app

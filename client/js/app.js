@@ -65,6 +65,7 @@ const kbd = $('#kbd');
 let rfb = null;
 let connected = false;
 let reconnectTimer = null;
+let failures = 0; // consecutive connection attempts that never got a picture
 let userDisconnected = false;
 
 function setStatus(text, kind = '') {
@@ -629,6 +630,7 @@ function connect() {
 
     rfb.addEventListener('connect', () => {
         connected = true;
+        failures = 0;
         connectDlg.close();
         setStatus('');
         lastMask = 0;
@@ -640,8 +642,20 @@ function connect() {
             setStatus('Disconnected');
             showConnect();
         } else {
+            failures++;
             setStatus('Connection lost, retrying…', 'warn');
-            reconnectTimer = setTimeout(connect, 2000);
+            explainFailure().then((why) => {
+                if (userDisconnected) return;
+                if (why && failures >= 2) {
+                    // A known setup problem: stop hammering and say what to fix.
+                    userDisconnected = true;
+                    setStatus('');
+                    showConnect(why);
+                    return;
+                }
+                const delay = Math.min(10000, 1000 * 2 ** Math.min(failures, 4));
+                reconnectTimer = setTimeout(connect, delay);
+            });
         }
     });
     rfb.addEventListener('credentialsrequired', () => {
@@ -655,6 +669,20 @@ function connect() {
         showConnect(`Authentication failed${e.detail.reason ? `: ${e.detail.reason}` : ''}`);
     });
     rfb.addEventListener('desktopname', (e) => { document.title = `${e.detail.name} · CADPad`; });
+}
+
+// Ask the bridge why the last connection failed (VNC server down, loopback
+// connections refused, ...). Returns a message or ''.
+async function explainFailure() {
+    if (settings.url.trim()) return ''; // custom URL: may not be our bridge
+    try {
+        const r = await fetch('status', { cache: 'no-store' });
+        const st = await r.json();
+        if (st.error && Date.now() / 1000 - st.time < 30) return st.error;
+    } catch { /* bridge unreachable */
+        return 'Cannot reach the CADPad bridge on the PC. Is start.bat still running?';
+    }
+    return '';
 }
 
 function disconnect() {

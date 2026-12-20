@@ -118,6 +118,12 @@ UltraVNC also works (enable *Allow Loopback Connections* in its Admin
 Properties) and is often faster with its screen-capture driver. TigerVNC's
 `winvnc4` works too.
 
+**Troubleshooting:** if the iPad says *"Connection lost, retrying…"*, or the
+bridge window shows `session start` and `session end` in the same second,
+loopback connections are still off. Tick *Allow loopback connections*, press
+**Apply**, and reload the page on the iPad. Newer versions of CADPad show this
+message on the iPad directly.
+
 ### 2. Start the bridge
 
 Copy the **whole** repository to a folder on the PC's local disk, for example
