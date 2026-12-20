@@ -112,6 +112,7 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
     await ws.prepare(request)
     host, port = request.app[TARGET]
     peer = request.remote
+    await fix_session(request.app)
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=5)
     except (OSError, asyncio.TimeoutError) as e:
@@ -129,7 +130,6 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
         # Pointer events are tiny; send them right away.
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     log.info("session start %s -> %s:%s", peer, host, port)
-    await fix_session(request.app, peer)
     request.app[DISPLAY].session_started()
     request.app[VIRTUAL].session_started()
 
@@ -206,9 +206,9 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
-async def restart_vnc(app: web.Application) -> None:
+async def restart_vnc(app: web.Application, force: bool = False) -> None:
     fixes = app[FIXES]
-    if not fixes.get("enabled") or time.monotonic() - fixes.get("vnc", -1e9) < RESTART_EVERY:
+    if not fixes.get("enabled") or (not force and time.monotonic() - fixes.get("vnc", -1e9) < RESTART_EVERY):
         return
     fixes["vnc"] = time.monotonic()
     log.warning("restarting the VNC server's service...")
@@ -220,31 +220,38 @@ async def restart_vnc(app: web.Application) -> None:
         await asyncio.sleep(3)   # let it start listening before the iPad retries
 
 
-async def fix_session(app: web.Application, peer: str | None = None) -> None:
-    """A Windows session in Remote Desktop is invisible to VNC: put it back on
-    the PC's own screen (signed in) when the iPad connects, if Remote Desktop
-    was closed or is open on this same iPad."""
+async def fix_session(app: web.Application) -> None:
+    """A Windows session in Remote Desktop is invisible to VNC: when the iPad
+    connects, put it back on the PC's own screen (still signed in)."""
     if not app[FIXES].get("enabled"):
         return
     state = windows_util.session_state()
-    same_device = state == "remote" and peer and windows_util.rdp_client_ip() == peer
-    if state == "disconnected" or same_device:
-        log.warning("Windows is in %s; moving it back to the PC's screen",
-                    "Remote Desktop on this same iPad" if same_device else "a closed Remote Desktop session")
-        ok, out = await asyncio.to_thread(windows_util.move_session_to_console)
-        (log.info if ok else log.warning)("move to the PC's screen %s %s", "done" if ok else "failed:", out)
-        if ok:
-            await asyncio.sleep(2)
-    elif state == "remote":
-        log.warning("Windows is in use over Remote Desktop from %s, so VNC only sees the sign-in screen",
-                    windows_util.rdp_client_ip() or "another device")
+    if state == "remote":
+        log.warning("Windows is in Remote Desktop (from %s); taking it back for the iPad",
+                    windows_util.rdp_client_ip() or "unknown address")
+        await move_to_console(app)
+    elif state == "disconnected":
+        log.warning("Windows is in a closed Remote Desktop session; taking it back for the iPad")
+        await move_to_console(app)
+
+
+async def move_to_console(app: web.Application) -> tuple[bool, str]:
+    ok, out = await asyncio.to_thread(windows_util.move_session_to_console)
+    (log.info if ok else log.warning)("move to the PC's screen %s %s", "done" if ok else "failed:", out)
+    if ok:
+        await asyncio.sleep(2)
+        # TightVNC tends to hang after the desktop changes session.
+        await restart_vnc(app, force=True)
+        if windows_util.session_state() == "remote":
+            log.warning("Remote Desktop took Windows back right away: close the Remote Desktop "
+                        "app (or its session) on the other device")
+    return ok, out
 
 
 async def console_handler(request: web.Request) -> web.Response:
     """Move Windows from Remote Desktop back to the PC's screen (the iPad asks)."""
     log.info("iPad asks to move Windows back from Remote Desktop")
-    ok, out = await asyncio.to_thread(windows_util.move_session_to_console)
-    (log.info if ok else log.warning)("move to the PC's screen %s %s", "done" if ok else "failed:", out)
+    ok, out = await move_to_console(request.app)
     return web.json_response({"ok": ok, "reason": "" if ok else out})
 
 

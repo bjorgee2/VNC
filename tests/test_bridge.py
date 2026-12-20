@@ -161,27 +161,30 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         r = await c.post("/display", json={"width": 1000, "height": 700, "scale": 1, "mode": "virtual"})
         self.assertEqual((await r.json())["reason"], "remote")
 
-    async def test_same_ipad_remote_desktop_is_moved_back(self):
+    async def test_remote_desktop_is_taken_back_on_connect(self):
         wu = cadpad_bridge.windows_util
-        saved = (wu.session_state, wu.rdp_client_ip, wu.move_session_to_console)
-        self.addCleanup(lambda: (setattr(wu, "session_state", saved[0]), setattr(wu, "rdp_client_ip", saved[1]),
-                                 setattr(wu, "move_session_to_console", saved[2])))
-        moves = []
-        wu.session_state = lambda: "remote"
-        wu.move_session_to_console = lambda: (moves.append(1), (True, ""))[1]
+        names = ("session_state", "rdp_client_ip", "move_session_to_console", "restart_vnc_service")
+        saved = {n: getattr(wu, n) for n in names}
+        self.addCleanup(lambda: [setattr(wu, n, f) for n, f in saved.items()])
+        state = {"s": "remote"}
+        calls = []
+        wu.session_state = lambda: state["s"]
+        wu.rdp_client_ip = lambda: "10.9.9.9"
+        wu.move_session_to_console = lambda: (calls.append("move"), state.update(s="console"), (True, ""))[2]
+        wu.restart_vnc_service = lambda: (calls.append("restart"), (True, "ok"))[1]
+        sleep = cadpad_bridge.asyncio.sleep
+        cadpad_bridge.asyncio.sleep = lambda t: sleep(0)
+        self.addCleanup(setattr, cadpad_bridge.asyncio, "sleep", sleep)
         c = await self.client(fixes=True)
-
-        wu.rdp_client_ip = lambda: "10.9.9.9"          # someone else's Remote Desktop: leave it
+        ws = await c.ws_connect("/websockify", protocols=("binary",))
+        self.assertEqual((await ws.receive()).data, b"RFB 003.008\n")
+        await ws.close()
+        self.assertEqual(calls, ["move", "restart"])
+        # Already on the PC's screen: nothing to do.
         ws = await c.ws_connect("/websockify", protocols=("binary",))
         await ws.receive()
         await ws.close()
-        self.assertEqual(moves, [])
-
-        wu.rdp_client_ip = lambda: "127.0.0.1"         # the same device as the iPad
-        ws = await c.ws_connect("/websockify", protocols=("binary",))
-        await ws.receive()
-        await ws.close()
-        self.assertEqual(moves, [1])
+        self.assertEqual(calls, ["move", "restart"])
 
     async def test_log_page(self):
         c = await self.client()
