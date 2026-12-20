@@ -4,7 +4,7 @@ import { getKeysym, getKeycode } from '../vendor/novnc/core/input/util.js';
 import { GestureEngine, DEFAULTS as GESTURE_DEFAULTS } from './gestures.js';
 import {
     comboEvents, textEvents, ACTIONS, MODIFIER_KEYS,
-    DEFAULT_TOOLBAR, VIEWS_MENU, NUMPAD,
+    DEFAULT_TOOLBAR, VIEWS_MENU, NUMPAD, PINPAD,
 } from './keys.js';
 
 // ---------------------------------------------------------------------------
@@ -381,15 +381,34 @@ async function refreshMonitors() {
         screens.list = d.monitors || [];
         screens.virtual = d.virtual || null;
         screens.locked = !!d.locked;
-        if (screens.locked && !wasLocked) {
-            flash('PC is locked: sign in with your PIN (⌨ for the keyboard)');
+        if (!screens.locked && wasLocked) {
+            $('#pinpad').hidden = true;
+            screens.key = '';           // zoom back out
+            if (pendingDisplay) {
+                pendingDisplay = false;
+                requestDisplay(true);   // signed in: now make the iPad screen
+            }
         }
-        if (!screens.locked && wasLocked && pendingDisplay) {
-            pendingDisplay = false;
-            requestDisplay(true);   // signed in: now make the iPad screen
-        }
+        refreshLayout();
+        if (screens.locked && !wasLocked) showSignIn();
+        return;
     } catch { /* older bridge */ }
     refreshLayout();
+}
+
+// Locked PC: open the PIN pad, wake the lock screen so the PIN box shows,
+// and zoom in on the middle of the main screen where Windows puts it.
+function showSignIn() {
+    $('#pinpad').hidden = false;
+    renderRail();
+    sendCombo('Ctrl');
+    const R = regionLayout();
+    if (!R) return;
+    const s0 = fitScale(R);
+    local.s = s0 * 1.8;
+    local.tx = stage.clientWidth / 2 - (R.x + R.w / 2) * local.s;
+    local.ty = stage.clientHeight / 2 - (R.y + R.h * 0.55) * local.s;
+    applyLocal();
 }
 
 let flashTimer = 0;
@@ -729,6 +748,18 @@ function buildNumpad() {
     }
     $('#numpad .close').addEventListener('click', () => togglePanel($('#numpad')));
     makeDraggable($('#numpad'), $('#numpad header'));
+
+    const pins = $('#pinpad .keys');
+    for (const row of PINPAD) {
+        for (const k of row) {
+            const entry = typeof k === 'string' ? { label: k, text: k } : k;
+            pins.appendChild(makeButton(entry));
+        }
+    }
+    $('#pinpad .close').addEventListener('click', () => togglePanel($('#pinpad')));
+    $('#pinpad .wake').addEventListener('pointerdown', (e) => e.preventDefault());
+    $('#pinpad .wake').addEventListener('click', () => sendCombo('Ctrl'));
+    makeDraggable($('#pinpad'), $('#pinpad header'));
 }
 
 function makeDraggable(panel, handle) {

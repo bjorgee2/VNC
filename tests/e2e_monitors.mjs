@@ -94,8 +94,14 @@ try {
     writeFileSync(lock, '1');
     await page.waitForFunction(() => window.cadpad.toRemote(640, 410)?.x < 1000, null, { timeout: 6000 });
     console.log('ok  locked PC -> main screen');
+    await page.waitForSelector('#pinpad:not([hidden])', { timeout: 2000 });
+    assert.ok(await page.isVisible('#reset-zoom'), 'zoomed in on the sign-in box');
+    if (shots) await page.screenshot({ path: path.join(shots, 'locked.png') });
+    console.log('ok  PIN pad pops up and the sign-in box is zoomed in');
     rmSync(lock);
     await page.waitForFunction(() => window.cadpad.toRemote(640, 410)?.x >= 1000, null, { timeout: 6000 });
+    await page.waitForSelector('#pinpad', { state: 'hidden', timeout: 2000 });
+    assert.ok(!(await page.isVisible('#reset-zoom')), 'zoomed back out');
     console.log('ok  unlocked -> back to the iPad screen');
     console.log('\nall multi-monitor checks passed');
 } finally {

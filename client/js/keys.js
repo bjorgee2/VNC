@@ -152,6 +152,14 @@ export const VIEWS_MENU = [
 ];
 
 // Number pad: SolidWorks accepts units and equations in dimension fields.
+// Shown by itself while the PC is locked, for the Windows PIN.
+export const PINPAD = [
+    ['1', '2', '3'],
+    ['4', '5', '6'],
+    ['7', '8', '9'],
+    [{ label: '⌫', keys: 'Backspace' }, '0', { label: '↵', keys: 'Enter' }],
+];
+
 export const NUMPAD = [
     ['7', '8', '9', { label: '⌫', keys: 'Backspace' }],
     ['4', '5', '6', { label: '−', text: '-' }],
