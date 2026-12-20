@@ -13,16 +13,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
+import ctypes
 import ipaddress
 import logging
 import socket
 import ssl
+import sys
 import time
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
 from display import DisplayManager
+from virtual_display import VirtualMonitorManager
+import windows_util
 
 log = logging.getLogger("cadpad")
 
@@ -38,6 +43,7 @@ CLIENT = web.AppKey("client_dir", Path)
 ALLOW = web.AppKey("allow", object)
 STATUS = web.AppKey("status", dict)
 DISPLAY = web.AppKey("display", DisplayManager)
+VIRTUAL = web.AppKey("virtual", VirtualMonitorManager)
 
 LOOPBACK_HINT = (
     "The VNC server accepted the connection and closed it immediately. "
@@ -116,6 +122,7 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     log.info("session start %s -> %s:%s", peer, host, port)
     request.app[DISPLAY].session_started()
+    request.app[VIRTUAL].session_started()
 
     status = request.app[STATUS]
     received = 0
@@ -164,6 +171,7 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
         except OSError:
             pass
         request.app[DISPLAY].session_ended()
+        request.app[VIRTUAL].session_ended()
         log.info("session end %s (%d bytes from VNC in %.1fs)", peer, received,
                  time.monotonic() - started)
         if 0 < received < 512:
@@ -190,16 +198,31 @@ async def client_log(request: web.Request) -> web.Response:
 
 
 async def display_handler(request: web.Request) -> web.Response:
-    """The iPad asks for a desktop resolution matching its screen shape."""
+    """The iPad asks for a screen that fits it.
+
+    mode "virtual": add (or resize) a virtual monitor with the iPad's shape;
+                    falls back to "resize" if the driver isn't available.
+    mode "resize":  change the resolution of an existing monitor (device).
+    """
     try:
         body = await request.json()
         w, h = float(body["width"]), float(body["height"])
         scale = float(body.get("scale", 1.5))
         device = body.get("device") or None
-        if device is not None and not isinstance(device, str):
+        mode = body.get("mode", "resize")
+        if (device is not None and not isinstance(device, str)) or mode not in ("virtual", "resize"):
             raise TypeError
     except (ValueError, KeyError, TypeError, AttributeError):
-        raise web.HTTPBadRequest(text="expected {width, height, scale, device?}")
+        raise web.HTTPBadRequest(text="expected {width, height, scale, mode, device?}")
+    if mode == "virtual":
+        vm = request.app[VIRTUAL]
+        if vm.available():
+            result = await vm.ensure(w, h, scale)
+            if result.get("ok"):
+                return web.json_response(result)
+            device = None  # fall back to the primary monitor
+        else:
+            log.info("virtual monitor not available; matching a real monitor instead")
     known = {m["device"] for m in request.app[DISPLAY].monitors()}
     if device and device not in known:
         raise web.HTTPBadRequest(text="unknown monitor")
@@ -210,10 +233,30 @@ async def display_handler(request: web.Request) -> web.Response:
 
 
 async def monitors_handler(request: web.Request) -> web.Response:
-    """Where each monitor sits in the VNC picture (virtual desktop coordinates)."""
-    return web.json_response({"monitors": request.app[DISPLAY].monitors(),
-                              "resize": request.app[DISPLAY].available},
-                             headers={"Cache-Control": "no-store"})
+    """Where each monitor sits in the VNC picture, which one is virtual,
+    and whether the PC is locked (the sign-in screen is on the primary)."""
+    vm = request.app[VIRTUAL]
+    return web.json_response({
+        "monitors": request.app[DISPLAY].monitors(),
+        "virtual": vm.device,
+        "locked": windows_util.is_locked(),
+        "resize": request.app[DISPLAY].available,
+        "virtualAvailable": vm.available(),
+    }, headers={"Cache-Control": "no-store"})
+
+
+async def bring_here_handler(request: web.Request) -> web.Response:
+    """Move SolidWorks (or the active window) onto the monitor the iPad shows."""
+    try:
+        device = (await request.json())["device"]
+    except (ValueError, KeyError, TypeError):
+        raise web.HTTPBadRequest(text="expected {device}")
+    mon = next((m for m in request.app[DISPLAY].monitors() if m["device"] == device), None)
+    if mon is None:
+        raise web.HTTPBadRequest(text="unknown monitor")
+    rect = {"x": mon["ax"], "y": mon["ay"], "w": mon["w"], "h": mon["h"]}
+    title = await asyncio.to_thread(windows_util.move_app_to, rect)
+    return web.json_response({"ok": bool(title), "window": title})
 
 
 async def status_handler(request: web.Request) -> web.Response:
@@ -227,18 +270,21 @@ async def index(request: web.Request) -> web.FileResponse:
 
 def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
              allow: list[str] | None = DEFAULT_ALLOW,
-             display: DisplayManager | None = None) -> web.Application:
+             display: DisplayManager | None = None,
+             virtual: VirtualMonitorManager | None = None) -> web.Application:
     app = web.Application(middlewares=[allowlist_mw, no_cache_mw])
     app[TARGET] = target
     app[CLIENT] = client_dir
     app[ALLOW] = None if allow is None else [ipaddress.ip_network(a, strict=False) for a in allow]
     app[STATUS] = {}
     app[DISPLAY] = display or DisplayManager(enabled=False)
+    app[VIRTUAL] = virtual or VirtualMonitorManager(app[DISPLAY], enabled=False)
     app.router.add_get("/websockify", websockify)
     app.router.add_get("/status", status_handler)
     app.router.add_post("/clientlog", client_log)
     app.router.add_post("/display", display_handler)
     app.router.add_get("/monitors", monitors_handler)
+    app.router.add_post("/bringhere", bring_here_handler)
     app.router.add_get("/", index)
     app.router.add_static("/", client_dir, show_index=False, follow_symlinks=False)
     return app
@@ -274,6 +320,8 @@ def main(argv: list[str] | None = None) -> None:
                    help="folder containing the web app's index.html (found automatically)")
     p.add_argument("--no-resize", action="store_true",
                    help="never change the PC's display resolution to match the iPad")
+    p.add_argument("--no-virtual", action="store_true",
+                   help="never create a virtual monitor for the iPad")
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args(argv)
 
@@ -298,16 +346,28 @@ def main(argv: list[str] | None = None) -> None:
 
     allow = None if a.allow_any else (a.allow or DEFAULT_ALLOW)
     display = DisplayManager(enabled=not a.no_resize)
-    app = make_app(parse_target(a.vnc), client_dir, allow, display)
+    virtual = VirtualMonitorManager(display, enabled=not a.no_virtual)
+    atexit.register(virtual.shutdown)
+    app = make_app(parse_target(a.vnc), client_dir, allow, display, virtual)
 
     scheme = "https" if ssl_ctx else "http"
     print(f"\nCADPad bridge -> VNC at {a.vnc}")
     print("Open one of these on the iPad (Safari, then Share > Add to Home Screen):")
     for ip in local_addresses() or ["<this-pc-ip>"]:
         print(f"    {scheme}://{ip}:{a.port}/")
-    if display.available:
+    if virtual.available():
+        print("Virtual monitor: an iPad-sized monitor is added while the iPad is connected.")
+        try:
+            if not ctypes.windll.shell32.IsUserAnAdmin():
+                print("  Note: not running as Administrator, so custom iPad resolutions can't be")
+                print("  added; the closest built-in size is used. Run start.bat as Administrator.")
+        except (AttributeError, OSError):
+            pass
+    elif display.available:
         print("The display resolution follows the iPad while it is connected")
         print("(restored afterwards; start with --no-resize to turn this off).")
+        if sys.platform == "win32" and not a.no_virtual:
+            print("Tip: run install-virtual-display.ps1 once for a dedicated iPad-sized monitor.")
     print("Press Ctrl+C to stop.\n")
     web.run_app(app, host=a.listen, port=a.port, ssl_context=ssl_ctx, print=None,
                 access_log=None)

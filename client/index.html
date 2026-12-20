@@ -98,7 +98,13 @@
       <label>Quality when still (0–9) <input name="quality" type="number" min="0" max="9" step="1"></label>
       <label>Quality while moving (0–9) <input name="navQuality" type="number" min="0" max="9" step="1"></label>
       <label>Compression (0–9) <input name="compression" type="number" min="0" max="9" step="1"></label>
-      <label class="check"><input name="matchResolution" type="checkbox"> Change the PC's resolution to fit this iPad</label>
+      <label>Screen for the iPad
+        <select name="displayMode">
+          <option value="virtual">Add a virtual iPad-sized monitor (best)</option>
+          <option value="resize">Change a real monitor's resolution</option>
+          <option value="off">Leave the PC's screens alone</option>
+        </select>
+      </label>
       <label>PC resolution
         <select name="resolutionScale">
           <option value="1">Largest text (lowest resolution)</option>

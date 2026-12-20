@@ -74,7 +74,7 @@ def normalize_monitors(mons: list[dict]) -> list[dict]:
         return []
     x0 = min(m["x"] for m in mons)
     y0 = min(m["y"] for m in mons)
-    out = [{**m, "x": m["x"] - x0, "y": m["y"] - y0} for m in mons]
+    out = [{**m, "x": m["x"] - x0, "y": m["y"] - y0, "ax": m["x"], "ay": m["y"]} for m in mons]
     return sorted(out, key=lambda m: (not m["primary"], m["x"], m["y"]))
 
 

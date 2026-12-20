@@ -1,0 +1,103 @@
+"""Small Windows helpers: is the PC locked, and move an app's window to a monitor."""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import sys
+
+log = logging.getLogger("cadpad")
+
+
+def is_locked() -> bool:
+    """True while the Windows lock / sign-in screen is showing."""
+    if sys.platform != "win32":
+        return False
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    u.OpenInputDesktop.restype = ctypes.c_void_p
+    u.OpenInputDesktop.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    u.GetUserObjectInformationW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                            ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+    u.CloseDesktop.argtypes = [ctypes.c_void_p]
+    h = u.OpenInputDesktop(0, 0, 0x0001)  # DESKTOP_READOBJECTS
+    if not h:
+        return True  # the secure (Winlogon) desktop refuses us: locked
+    try:
+        buf = ctypes.create_unicode_buffer(64)
+        need = ctypes.c_uint32(0)
+        if not u.GetUserObjectInformationW(h, 2, buf, ctypes.sizeof(buf), ctypes.byref(need)):
+            return False
+        return buf.value.lower() != "default"
+    finally:
+        u.CloseDesktop(h)
+
+
+def move_app_to(rect: dict, exe: str = "sldworks.exe") -> str:
+    """Move the biggest window of `exe` (or, if it isn't running, the
+    foreground window) onto the monitor `rect` {x, y, w, h} and maximize it.
+    Returns the title of the window moved, or '' if none."""
+    if sys.platform != "win32":
+        return ""
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("l", ctypes.c_int32), ("t", ctypes.c_int32), ("r", ctypes.c_int32), ("b", ctypes.c_int32)]
+
+    k.OpenProcess.restype = ctypes.c_void_p
+    k.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_wchar_p,
+                                             ctypes.POINTER(ctypes.c_uint32)]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    u.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    u.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(RECT)]
+    u.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    u.GetWindow.restype = ctypes.c_void_p
+    u.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    u.GetForegroundWindow.restype = ctypes.c_void_p
+    u.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, ctypes.c_uint32]
+    u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+
+    def image(hwnd) -> str:
+        pid = ctypes.c_uint32(0)
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        hp = k.OpenProcess(0x1000, 0, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not hp:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            n = ctypes.c_uint32(len(buf))
+            return buf.value.rsplit("\\", 1)[-1].lower() if k.QueryFullProcessImageNameW(hp, 0, buf, ctypes.byref(n)) else ""
+        finally:
+            k.CloseHandle(hp)
+
+    best = [None, 0]
+    proc_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+    def cb(hwnd, _):
+        if not u.IsWindowVisible(hwnd) or u.GetWindow(hwnd, 4):  # GW_OWNER: skip dialogs
+            return 1
+        if image(hwnd) != exe.lower():
+            return 1
+        r = RECT()
+        u.GetWindowRect(hwnd, ctypes.byref(r))
+        area = (r.r - r.l) * (r.b - r.t)
+        if area > best[1]:
+            best[0], best[1] = hwnd, area
+        return 1
+
+    u.EnumWindows(proc_t(cb), None)
+    hwnd = best[0] or u.GetForegroundWindow()
+    if not hwnd:
+        return ""
+    u.ShowWindow(hwnd, 9)  # SW_RESTORE, so it can be moved
+    u.SetWindowPos(hwnd, None, rect["x"] + 40, rect["y"] + 40,
+                   max(400, rect["w"] - 80), max(300, rect["h"] - 80), 0x0004 | 0x0040)
+    u.ShowWindow(hwnd, 3)  # SW_MAXIMIZE on its new monitor
+    u.SetForegroundWindow(hwnd)
+    title = ctypes.create_unicode_buffer(256)
+    u.GetWindowTextW(hwnd, title, 256)
+    log.info("moved '%s' to the monitor at %s,%s", title.value, rect["x"], rect["y"])
+    return title.value or "window"

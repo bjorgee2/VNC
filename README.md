@@ -163,9 +163,38 @@ create a Task Scheduler task "At log on".
 
 ---
 
+## A virtual iPad-sized monitor (recommended)
+
+With the free **Parsec Virtual Display Driver** installed, the bridge adds a
+monitor that exists only for the iPad, shaped and sized like its screen. The
+iPad shows just that monitor, and your real monitors are never changed.
+
+1. Double-click **`host\install-virtual-display.bat`** once and approve the
+   Administrator prompt. It installs the driver with winget
+   (`Parsec.ParsecVDD`).
+2. Run `start.bat` **as Administrator**. The bridge window says *"Virtual
+   monitor: …"*.
+3. Connect from the iPad. The first connect takes a few seconds longer while
+   the iPad's exact resolution is added to the driver.
+4. Open **🖥 Screens → Bring SolidWorks here** to move SolidWorks onto the
+   iPad's monitor and maximize it there.
+
+When the iPad disconnects, the monitor is removed after 20 seconds and Windows
+moves its windows back. If the bridge is closed or crashes, the driver removes
+the monitor by itself.
+
+**🖥 Screens** (shown when the PC has more than one monitor) switches between
+the iPad screen, any real monitor, and all screens at once. While the PC is
+locked, the iPad switches to the main monitor automatically, because that's
+where Windows shows the sign-in screen. It switches back once you've signed in.
+
+Without the driver, the bridge falls back to changing a real monitor's
+resolution (below). Choose the behavior in *Settings → Screen for the iPad*.
+To switch this off on the PC, start the bridge with `--no-virtual`.
+
 ## Getting the best experience
 
-- **The resolution changes automatically.** VNC shows the PC's real desktop
+- **Without the virtual monitor, the resolution changes automatically.** VNC shows the PC's real desktop
   scaled to fit, so a 4K desktop squeezed onto 11 inches makes SolidWorks' UI
   tiny. When the iPad connects, the bridge switches the PC's main display to
   the mode closest to the iPad's shape. For example, a 4K monitor becomes
@@ -181,9 +210,8 @@ create a Task Scheduler task "At log on".
     scaling in the NVIDIA, AMD or Intel control panel for more 4:3 and 16:10
     choices. With no monitor attached, an HDMI dummy plug or a virtual display
     driver offers nearly any mode.
-- **One monitor.** VNC servers share the whole desktop. With two monitors, tell
-  the server to share only the primary one (TightVNC: *Server → Display*), or
-  everything shrinks.
+- **Several monitors.** TightVNC sends all of them as one wide picture, and the
+  iPad shows one at a time (see 🖥 Screens above).
 - **Picture quality.** CADPad drops JPEG quality while you orbit, pan or zoom,
   then sharpens it again when you stop. Tune both levels in Settings. On a slow
   network, lower "Quality when still".
@@ -214,7 +242,9 @@ client/              web app (served by the bridge)
   vendor/novnc/      noVNC 1.7 core (RFB protocol + decoders), MPL-2.0
 host/
   cadpad_bridge.py   static server + WebSocket↔TCP relay (aiohttp)
-  display.py         matches the Windows resolution to the iPad, restores it
+  display.py         monitors; matches a monitor's resolution to the iPad
+  virtual_display.py Parsec virtual monitor: add/remove/keep-alive, custom modes
+  windows_util.py    lock-screen detection, move SolidWorks to a monitor
   start.bat/.ps1     Windows launcher
 tests/
   gestures.test.mjs  gesture engine unit tests

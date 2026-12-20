@@ -59,7 +59,8 @@ const SETTINGS_DEFAULTS = {
     navQuality: 2,           // ... while orbiting / panning / zooming
     compression: 2,
     toolbarJson: '',         // custom toolbar override (JSON array)
-    matchResolution: true,   // ask the bridge to set the PC to the iPad's shape
+    displayMode: 'virtual',  // 'virtual' iPad-sized monitor | 'resize' a real one | 'off'
+    screenChoice: 'auto',    // which monitor to show: 'auto' | 'all' | a device name
     resolutionScale: 1.5,    // PC pixels per iPad point: higher = more room, smaller UI
     ...Object.fromEntries(Object.entries(GESTURE_DEFAULTS).filter(([k]) => [
         'rotateSensitivity', 'panSensitivity', 'zoomStep', 'longPressMs',
@@ -77,6 +78,7 @@ function loadSettings() {
 }
 
 const settings = loadSettings();
+if (settings.matchResolution === false) { settings.displayMode = 'off'; delete settings.matchResolution; }
 
 function saveSettings() {
     const copy = { ...settings };
@@ -124,21 +126,22 @@ function toRemote(x, y) {
     const r = c.getBoundingClientRect();
     const fx = Math.round((x - r.left) / r.width * c.width);
     const fy = Math.round((y - r.top) / r.height * c.height);
-    return {
-        x: Math.max(0, Math.min(c.width - 1, fx)),
-        y: Math.max(0, Math.min(c.height - 1, fy)),
-    };
+    // Stay on the monitor being shown, never stray onto a hidden one.
+    const m = focusMonitor();
+    const [x0, y0, x1, y1] = m ? [m.x, m.y, m.x + m.w - 1, m.y + m.h - 1] : [0, 0, c.width - 1, c.height - 1];
+    return { x: Math.max(x0, Math.min(x1, fx)), y: Math.max(y0, Math.min(y1, fy)) };
 }
 
 // Visible part of the remote screen in client px (for orbit re-gripping).
 function remoteBounds() {
-    const c = canvas();
-    if (!c) return null;
-    const r = c.getBoundingClientRect();
+    const R = regionLayout();
+    if (!R) return null;
     const s = stage.getBoundingClientRect();
+    const left = s.left + local.tx + R.x * local.s;
+    const top = s.top + local.ty + R.y * local.s;
     return {
-        left: Math.max(r.left, s.left), top: Math.max(r.top, s.top),
-        right: Math.min(r.right, s.right), bottom: Math.min(r.bottom, s.bottom),
+        left: Math.max(left, s.left), top: Math.max(top, s.top),
+        right: Math.min(left + R.w * local.s, s.right), bottom: Math.min(top + R.h * local.s, s.bottom),
     };
 }
 
@@ -262,22 +265,115 @@ function nav(active) {
 
 const local = { s: 1, tx: 0, ty: 0, mode: false };
 
+// ---- monitors: with several screens, TightVNC sends one wide picture; show
+// one monitor of it at a time (a virtual iPad-sized one when there is one).
+
+const screens = { list: [], virtual: null, locked: false, focus: null, key: '' };
+
+function focusMonitor() {
+    return screens.list.find((m) => m.device === screens.focus) || null;
+}
+
+function chooseFocus() {
+    const c = canvas();
+    const list = screens.list;
+    // Only crop when the monitor layout matches the picture we receive.
+    const fits = c && list.length > 1 &&
+        Math.max(...list.map((m) => m.x + m.w)) === c.width &&
+        Math.max(...list.map((m) => m.y + m.h)) === c.height;
+    if (!fits) return null;
+    const primary = list.find((m) => m.primary) || list[0];
+    if (screens.locked) return primary.device;             // sign-in screen lives there
+    const choice = settings.screenChoice;
+    if (choice === 'all') return null;
+    if (list.some((m) => m.device === choice)) return choice;
+    if (screens.virtual && list.some((m) => m.device === screens.virtual)) return screens.virtual;
+    return primary.device;
+}
+
+// The shown region in #view's own (untransformed) coordinates.
+function regionLayout() {
+    const c = canvas();
+    if (!c || !c.width || !c.clientWidth) return null;
+    const k = c.clientWidth / c.width;
+    const m = focusMonitor();
+    if (!m) return { x: c.offsetLeft, y: c.offsetTop, w: c.clientWidth, h: c.clientHeight };
+    return { x: c.offsetLeft + m.x * k, y: c.offsetTop + m.y * k, w: m.w * k, h: m.h * k };
+}
+
+function fitScale(R) {
+    return Math.min(stage.clientWidth / R.w, stage.clientHeight / R.h);
+}
+
 function applyLocal() {
-    const r = stage.getBoundingClientRect();
-    local.s = Math.max(1, Math.min(8, local.s));
-    // Keep the zoomed view covering the stage.
-    local.tx = Math.min(0, Math.max(r.width - r.width * local.s, local.tx));
-    local.ty = Math.min(0, Math.max(r.height - r.height * local.s, local.ty));
-    view.style.transform = `translate(${local.tx}px, ${local.ty}px) scale(${local.s})`;
-    $('#reset-zoom').hidden = local.s === 1;
+    const R = regionLayout();
+    if (!R) { view.style.transform = ''; view.style.clipPath = ''; return; }
+    const W = stage.clientWidth, H = stage.clientHeight;
+    const s0 = fitScale(R);
+    local.s = Math.max(s0, Math.min(s0 * 8, local.s));
+    const s = local.s;
+    // Centre the region when it is smaller than the stage; otherwise keep it
+    // covering the stage while panning.
+    const cw = R.w * s, ch = R.h * s;
+    local.tx = cw <= W + 0.5 ? (W - cw) / 2 - R.x * s : Math.min(-R.x * s, Math.max(W - (R.x + R.w) * s, local.tx));
+    local.ty = ch <= H + 0.5 ? (H - ch) / 2 - R.y * s : Math.min(-R.y * s, Math.max(H - (R.y + R.h) * s, local.ty));
+    view.style.transform = `translate(${local.tx}px, ${local.ty}px) scale(${s})`;
+    view.style.clipPath = focusMonitor()
+        ? `inset(${R.y}px ${view.clientWidth - R.x - R.w}px ${view.clientHeight - R.y - R.h}px ${R.x}px)`
+        : '';
+    $('#reset-zoom').hidden = s <= s0 * 1.001;
     hideMarker();
 }
+
+function resetView() {
+    const R = regionLayout();
+    if (R) local.s = fitScale(R);
+    applyLocal();
+}
+
+// Re-fit when the picture size, the stage or the shown monitor changes.
+function refreshLayout() {
+    const c = canvas();
+    screens.focus = chooseFocus();
+    const key = [c?.width, c?.height, c?.clientWidth, stage.clientWidth, stage.clientHeight, screens.focus].join();
+    if (key !== screens.key) {
+        screens.key = key;
+        resetView();
+        renderRail();
+    }
+}
+
+async function refreshMonitors() {
+    if (!connected || settings.url.trim()) return;
+    try {
+        const r = await fetch('monitors', { cache: 'no-store' });
+        const d = await r.json();
+        const wasLocked = screens.locked;
+        screens.list = d.monitors || [];
+        screens.virtual = d.virtual || null;
+        screens.locked = !!d.locked;
+        if (screens.locked && !wasLocked && screens.list.length > 1) {
+            flash('PC is locked: showing the main screen so you can sign in');
+        }
+    } catch { /* older bridge */ }
+    refreshLayout();
+}
+
+let flashTimer = 0;
+function flash(text) {
+    setStatus(text);
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => { if (connected) setStatus(''); }, 3000);
+}
+
+setInterval(() => { if (connected) refreshMonitors(); }, 3000);
+setInterval(() => { if (connected) refreshLayout(); }, 700);
 
 function localPan(dx, dy) { local.tx += dx; local.ty += dy; applyLocal(); }
 
 function localZoom(f, cx, cy) {
     const r = stage.getBoundingClientRect();
-    const ns = Math.max(1, Math.min(8, local.s * f));
+    const ns = local.s * f;
     const px = cx - r.left, py = cy - r.top;
     local.tx = px - (px - local.tx) * (ns / local.s);
     local.ty = py - (py - local.ty) * (ns / local.s);
@@ -461,7 +557,8 @@ function toolbarDef() {
 }
 
 function runEntry(entry, btn) {
-    if (entry.keys) sendCombo(entry.keys);
+    if (entry.run) entry.run();
+    else if (entry.keys) sendCombo(entry.keys);
     else if (entry.text) sendText(entry.text);
     else if (entry.action) runAction(entry.action);
     else if (entry.modifier) toggleSticky(entry.modifier);
@@ -480,6 +577,7 @@ function runUi(ui, btn) {
         case 'views': openMenu(VIEWS_MENU, btn); break;
         case 'local': setLocalMode(!local.mode); break;
         case 'settings': openSettings(); break;
+        case 'screens': openMenu(screensMenu(), btn); break;
         case 'fit': runAction('zoomfit'); break;
     }
 }
@@ -514,9 +612,43 @@ function makeButton(entry) {
     return b;
 }
 
+function screensMenu() {
+    const items = screens.list.map((m, i) => {
+        const name = m.device === screens.virtual ? 'iPad screen' : m.primary ? 'Main screen' : `Screen ${i + 1}`;
+        return {
+            label: `${m.device === screens.focus ? '● ' : ''}${name} · ${m.w}×${m.h}`,
+            run: () => pickScreen(m.device === screens.virtual ? 'auto' : m.device),
+        };
+    });
+    items.push({ label: `${screens.focus ? '' : '● '}All screens`, run: () => pickScreen('all') });
+    if (screens.focus) {
+        items.push({ label: 'Bring SolidWorks here', run: bringHere });
+    }
+    return items;
+}
+
+function pickScreen(choice) {
+    settings.screenChoice = choice;
+    saveSettings();
+    refreshLayout();
+    if (settings.displayMode === 'resize') requestDisplay(true);
+}
+
+async function bringHere() {
+    try {
+        const r = await fetch('bringhere', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ device: screens.focus }),
+        });
+        const d = await r.json();
+        flash(d.ok ? `Moved "${d.window}" here` : 'SolidWorks window not found');
+    } catch { flash('Could not move the window'); }
+}
+
 function renderRail() {
     rail.replaceChildren();
     for (const entry of toolbarDef()) {
+        if (entry.ui === 'screens' && screens.list.length < 2) continue;
         if (entry.sep) { rail.appendChild(document.createElement('hr')); continue; }
         const b = makeButton(entry);
         if (entry.ui === 'local') b.classList.toggle('on', local.mode);
@@ -637,7 +769,7 @@ $('#settings .disconnect').addEventListener('click', () => {
     $('#settings').close();
     disconnect();
 });
-$('#reset-zoom').addEventListener('click', () => { local.s = 1; local.tx = 0; local.ty = 0; applyLocal(); });
+$('#reset-zoom').addEventListener('click', () => resetView());
 
 // ---------------------------------------------------------------------------
 // Connection
@@ -671,7 +803,7 @@ function connect() {
     rfb.addEventListener('connect', () => {
         connected = true;
         failures = 0;
-        requestDisplay(true);
+        refreshMonitors().then(() => requestDisplay(true));
         connectDlg.close();
         setStatus('');
         lastMask = 0;
@@ -717,24 +849,39 @@ function connect() {
 // iPad (shape + size). The bridge restores it after the iPad disconnects.
 let lastDisplayReq = '';
 async function requestDisplay(force = false) {
-    if (!settings.matchResolution || settings.url.trim()) return;
+    if (settings.displayMode === 'off' || settings.url.trim()) return;
     const r = stage.getBoundingClientRect();
-    const key = `${Math.round(r.width)}x${Math.round(r.height)}@${settings.resolutionScale}`;
+    const device = settings.displayMode === 'resize' ? screens.focus : null;
+    const key = `${Math.round(r.width)}x${Math.round(r.height)}@${settings.resolutionScale}/${settings.displayMode}/${device}`;
     if (!force && key === lastDisplayReq) return;
     lastDisplayReq = key;
+    if (settings.displayMode === 'virtual') setStatus('Preparing the iPad screen…');
     try {
         const res = await fetch('display', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ width: r.width, height: r.height, scale: +settings.resolutionScale }),
+            body: JSON.stringify({
+                width: r.width, height: r.height, scale: +settings.resolutionScale,
+                mode: settings.displayMode, device,
+            }),
         });
         const out = await res.json();
-        if (out.ok && out.changed) {
-            setStatus(`PC display set to ${out.mode.split('@')[0].replace('x', ' × ')}`);
-            setTimeout(() => { if (connected) setStatus(''); }, 2500);
-        } else if (!out.ok) {
-            console.info('Resolution matching:', out.reason);
+        if (out.ok) {
+            const size = out.mode.split('@')[0].replace('x', ' × ');
+            if (out.virtual) {
+                screens.virtual = out.device;
+                flash(out.created ? `iPad screen ready (${size}). Screens ▸ Bring SolidWorks here` : `iPad screen ${size}`);
+            } else if (out.changed) {
+                flash(`PC display set to ${size}`);
+            } else {
+                setStatus('');
+            }
+        } else {
+            setStatus('');
+            console.info('Screen matching:', out.reason);
         }
-    } catch { /* older bridge without /display */ }
+    } catch { setStatus(''); /* older bridge without /display */ }
+    // The desktop changes size: pick up the new monitor layout.
+    for (const ms of [600, 1500, 3000]) setTimeout(refreshMonitors, ms);
 }
 
 let displayTimer = 0;
@@ -790,7 +937,7 @@ $('#connect form').addEventListener('submit', (e) => {
 
 buildNumpad();
 renderRail();
-new ResizeObserver(() => applyLocal()).observe(stage);
+new ResizeObserver(() => refreshLayout()).observe(stage);
 const params = new URLSearchParams(location.search);
 if (params.has('autoconnect') || settings.password || params.has('nopassword')) connect();
 else showConnect();

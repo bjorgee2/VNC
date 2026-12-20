@@ -129,6 +129,7 @@ export const DEFAULT_TOOLBAR = [
     { label: 'S', action: 'shortcutbar', title: 'Shortcut bar (S) at the cursor' },
     { label: '⌖', action: 'zoomfit', title: 'Zoom to fit (F)' },
     { label: 'Views', ui: 'views', title: 'Standard views' },
+    { label: '🖥', ui: 'screens', title: 'Screens: choose which PC monitor to show' },
     { sep: true },
     { label: '123', ui: 'numpad', title: 'Number pad for dimensions' },
     { label: '⌨', ui: 'keyboard', title: 'Full on-screen keyboard' },
