@@ -1,8 +1,8 @@
 # CADPad bridge launcher for Windows.
 # First run creates a private Python environment in host\.venv and installs aiohttp.
-# Usage:  powershell -ExecutionPolicy Bypass -File start.ps1 [-Vnc localhost:5900] [-Port 6080] [-Cert cert.pem -Key key.pem]
+# Usage:  powershell -ExecutionPolicy Bypass -File start.ps1 [-Vnc 127.0.0.1:5900] [-Port 6080] [-Cert cert.pem -Key key.pem]
 param(
-    [string]$Vnc = "localhost:5900",
+    [string]$Vnc = "127.0.0.1:5900",
     [int]$Port = 6080,
     [string]$Cert = "",
     [string]$Key = ""

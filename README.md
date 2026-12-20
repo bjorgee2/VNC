@@ -120,9 +120,11 @@ Properties) and is often faster with its screen-capture driver. TigerVNC's
 
 **Troubleshooting:** if the iPad says *"Connection lost, retrying…"*, or the
 bridge window shows `session start` and `session end` in the same second,
-loopback connections are still off. Tick *Allow loopback connections*, press
-**Apply**, and reload the page on the iPad. Newer versions of CADPad show this
-message on the iPad directly.
+loopback connections are probably off. Tick *Allow loopback connections*,
+press **Apply**, and reload the page on the iPad. For any other failure, the
+bridge window shows the details: lines starting `iPad error:` are errors from
+the iPad, and `VNC server sent only:` shows what the VNC server said before it
+hung up. The iPad also shows the reason after two failed attempts.
 
 ### 2. Start the bridge
 
@@ -141,7 +143,7 @@ The window prints the address to open, for example `http://192.168.1.50:6080/`.
 Options (with `start.ps1`, or `cadpad_bridge.py` directly):
 
 ```
---vnc localhost:5900     where the VNC server listens
+--vnc 127.0.0.1:5900     where the VNC server listens
 --port 6080              port the iPad opens
 --cert c.pem --key k.pem serve https/wss
 --allow 192.168.1.0/24   restrict to specific networks (repeatable)

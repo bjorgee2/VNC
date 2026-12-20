@@ -4,7 +4,7 @@ Runs on the SolidWorks PC next to a normal VNC server (TightVNC, UltraVNC,
 TigerVNC...). The iPad opens http://<pc>:6080 and everything goes through
 this one port:
 
-    iPad Safari --HTTP/WebSocket--> cadpad_bridge (port 6080) --TCP--> VNC server (localhost:5900)
+    iPad Safari --HTTP/WebSocket--> cadpad_bridge (port 6080) --TCP--> VNC server (127.0.0.1:5900)
 
 Only private-network clients (LAN, Tailscale, localhost) are allowed by default.
 """
@@ -115,6 +115,7 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
 
     status = request.app[STATUS]
     received = 0
+    head = bytearray()   # first bytes from the VNC server, for diagnostics
     started = time.monotonic()
 
     async def vnc_to_ws():
@@ -125,6 +126,8 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
                 if not data:
                     break
                 received += len(data)
+                if len(head) < 512:
+                    head.extend(data[:512 - len(head)])
                 if received > 4096 and status.get("error"):
                     status.clear()  # pictures are flowing: we are connected
                 await ws.send_bytes(data)
@@ -158,7 +161,27 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
             pass
         log.info("session end %s (%d bytes from VNC in %.1fs)", peer, received,
                  time.monotonic() - started)
+        if 0 < received < 512:
+            # Short session: show what the server said (version, security
+            # types, failure reason...) so problems can be diagnosed.
+            log.warning("VNC server sent only: %s", describe(bytes(head)))
     return ws
+
+
+def describe(data: bytes) -> str:
+    text = "".join(chr(b) if 32 <= b < 127 else "." for b in data)
+    return f"{data.hex(' ')}  |{text}|"
+
+
+async def client_log(request: web.Request) -> web.Response:
+    """Errors reported by the iPad, printed here so they can be seen on the PC."""
+    try:
+        body = await request.json()
+        for entry in body.get("entries", [])[:20]:
+            log.warning("iPad %s: %s", str(entry.get("level", "log"))[:10], str(entry.get("msg", ""))[:500])
+    except (ValueError, AttributeError):
+        pass
+    return web.Response(status=204)
 
 
 async def status_handler(request: web.Request) -> web.Response:
@@ -179,6 +202,7 @@ def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
     app[STATUS] = {}
     app.router.add_get("/websockify", websockify)
     app.router.add_get("/status", status_handler)
+    app.router.add_post("/clientlog", client_log)
     app.router.add_get("/", index)
     app.router.add_static("/", client_dir, show_index=False, follow_symlinks=False)
     return app
@@ -204,7 +228,7 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--listen", default="0.0.0.0", help="address to listen on (default 0.0.0.0)")
     p.add_argument("--port", type=int, default=6080, help="port for the iPad to open (default 6080)")
-    p.add_argument("--vnc", default="localhost:5900", help="VNC server host:port (default localhost:5900)")
+    p.add_argument("--vnc", default="127.0.0.1:5900", help="VNC server host:port (default 127.0.0.1:5900)")
     p.add_argument("--cert", help="TLS certificate (PEM) to serve https/wss")
     p.add_argument("--key", help="TLS private key (PEM)")
     p.add_argument("--allow", action="append", metavar="CIDR",

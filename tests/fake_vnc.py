@@ -1,6 +1,10 @@
-"""Minimal RFB 3.8 server for tests: no auth, raw encoding, logs input as JSON lines.
+"""Minimal RFB 3.8 server for tests: raw encoding, logs input as JSON lines.
 
-Usage: python fake_vnc.py PORT LOGFILE [WIDTH HEIGHT]
+Usage: python fake_vnc.py PORT LOGFILE [WIDTH HEIGHT] [--tight]
+
+--tight: authenticate like TightVNC Server for Windows (Tight security type 16
+with a VNC password challenge, then the Tight ServerInit extension). Any
+password is accepted.
 """
 
 import asyncio
@@ -9,6 +13,7 @@ import struct
 import sys
 
 W, H = 1600, 1000
+TIGHT = "--tight" in sys.argv
 
 
 def frame() -> bytes:
@@ -39,13 +44,30 @@ async def handle(reader, writer, log):
 
     writer.write(b"RFB 003.008\n")
     await reader.readexactly(12)
-    writer.write(bytes((1, 1)))            # one security type: None
-    await reader.readexactly(1)
+    if TIGHT:
+        writer.write(bytes((2, 16, 2)))    # TightVNC offers Tight + VNC auth
+        await writer.drain()
+        chosen = (await reader.readexactly(1))[0]
+        emit({"t": "security", "v": chosen})
+        if chosen == 16:
+            writer.write(struct.pack(">I", 0))                       # no tunnels
+            writer.write(struct.pack(">I", 1) + struct.pack(">i", 2) + b"STDV" + b"VNCAUTH_")
+            await writer.drain()
+            (auth,) = struct.unpack(">i", await reader.readexactly(4))
+            emit({"t": "tightauth", "v": auth})
+        writer.write(bytes(range(16)))     # VNC auth challenge
+        await writer.drain()
+        await reader.readexactly(16)       # DES response (not checked)
+    else:
+        writer.write(bytes((1, 1)))        # one security type: None
+        await reader.readexactly(1)
     writer.write(struct.pack(">I", 0))     # SecurityResult OK
     await reader.readexactly(1)            # ClientInit
     name = b"fake-solidworks"
     pf = struct.pack(">BBBBHHHBBBxxx", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
     writer.write(struct.pack(">HH", W, H) + pf + struct.pack(">I", len(name)) + name)
+    if TIGHT and chosen == 16:
+        writer.write(struct.pack(">HHHxx", 0, 0, 0))  # Tight interaction caps: none
     await writer.drain()
     emit({"t": "connect"})
     fb = frame()
@@ -83,9 +105,10 @@ async def handle(reader, writer, log):
 
 async def main():
     global W, H
-    port, path = int(sys.argv[1]), sys.argv[2]
-    if len(sys.argv) > 4:
-        W, H = int(sys.argv[3]), int(sys.argv[4])
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    port, path = int(args[0]), args[1]
+    if len(args) > 3:
+        W, H = int(args[2]), int(args[3])
     log = open(path, "a", buffering=1)
     server = await asyncio.start_server(lambda r, w: handle(r, w, log), "127.0.0.1", port)
     print("ready", flush=True)

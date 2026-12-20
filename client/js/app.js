@@ -1,10 +1,46 @@
 import RFB from '../vendor/novnc/core/rfb.js';
+import { initLogging } from '../vendor/novnc/core/util/logging.js';
 import { getKeysym, getKeycode } from '../vendor/novnc/core/input/util.js';
 import { GestureEngine, DEFAULTS as GESTURE_DEFAULTS } from './gestures.js';
 import {
     comboEvents, textEvents, ACTIONS, MODIFIER_KEYS,
     DEFAULT_TOOLBAR, VIEWS_MENU, NUMPAD,
 } from './keys.js';
+
+// ---------------------------------------------------------------------------
+// Diagnostics: collect errors (ours and noVNC's) so they can be shown on the
+// iPad and printed in the bridge window on the PC.
+// ---------------------------------------------------------------------------
+
+const diag = { lastError: '', queue: [], timer: 0 };
+
+function report(level, args) {
+    const msg = args.map((a) => (a instanceof Error ? `${a.message}` : String(a))).join(' ');
+    // Expected and harmless: plain-http warning, and noVNC's follow-up noise.
+    if (/secure context|Tried changing state of a disconnected/i.test(msg)) return;
+    if (level === 'error') diag.lastError = msg;
+    diag.queue.push({ level, msg });
+    clearTimeout(diag.timer);
+    diag.timer = setTimeout(flushDiag, 250);
+}
+
+function flushDiag() {
+    const entries = diag.queue.splice(0);
+    if (!entries.length) return;
+    fetch('clientlog', {
+        method: 'POST', keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entries, ua: navigator.userAgent }),
+    }).catch(() => {});
+}
+
+for (const level of ['error', 'warn']) {
+    const orig = console[level].bind(console);
+    console[level] = (...args) => { orig(...args); report(level, args); };
+}
+initLogging('warn'); // re-bind noVNC's logger to the hooked console
+window.addEventListener('error', (e) => report('error', [`${e.message} (${e.filename}:${e.lineno})`]));
+window.addEventListener('unhandledrejection', (e) => report('error', [`Unhandled: ${e.reason?.stack || e.reason}`]));
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -611,6 +647,7 @@ function defaultUrl() {
 
 function connect() {
     clearTimeout(reconnectTimer);
+    diag.lastError = '';
     userDisconnected = false;
     if (rfb) { try { rfb.disconnect(); } catch { /* ignore */ } }
     screenEl.replaceChildren();
@@ -653,6 +690,7 @@ function connect() {
                     showConnect(why);
                     return;
                 }
+                if (why) setStatus(`${why} — retrying…`, 'warn');
                 const delay = Math.min(10000, 1000 * 2 ** Math.min(failures, 4));
                 reconnectTimer = setTimeout(connect, delay);
             });
@@ -674,7 +712,7 @@ function connect() {
 // Ask the bridge why the last connection failed (VNC server down, loopback
 // connections refused, ...). Returns a message or ''.
 async function explainFailure() {
-    if (settings.url.trim()) return ''; // custom URL: may not be our bridge
+    if (settings.url.trim()) return diag.lastError ? `Connection failed: ${diag.lastError}` : '';
     try {
         const r = await fetch('status', { cache: 'no-store' });
         const st = await r.json();
@@ -682,7 +720,7 @@ async function explainFailure() {
     } catch { /* bridge unreachable */
         return 'Cannot reach the CADPad bridge on the PC. Is start.bat still running?';
     }
-    return '';
+    return diag.lastError ? `Connection failed: ${diag.lastError}` : '';
 }
 
 function disconnect() {
