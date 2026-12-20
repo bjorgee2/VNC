@@ -27,16 +27,20 @@ class FakeDisplay:
     def __init__(self, modes, current):
         self._modes, self.cur, self.applied = modes, current, []
 
-    def modes(self):
+    def modes(self, device=None):
         return self._modes
 
-    def current(self):
+    def current(self, device=None):
         return self.cur
 
-    def apply(self, m):
-        self.applied.append(m)
+    def apply(self, m, device=None):
+        self.applied.append((m, device))
         self.cur = m
         return True
+
+    def monitors(self):
+        return [{"device": "\\\\.\\DISPLAY2", "x": -1920, "y": 200, "w": 1920, "h": 1080, "primary": False},
+                {"device": "\\\\.\\DISPLAY1", "x": 0, "y": 0, "w": 3840, "h": 2160, "primary": True}]
 
 
 class PickModeTest(unittest.TestCase):
@@ -63,6 +67,11 @@ class PickModeTest(unittest.TestCase):
         modes = [Mode(1920, 1080), Mode(2560, 1440), Mode(1280, 720)]
         w, h = IPAD_13
         self.assertEqual(pick_mode(modes, w / h, w * 1.5), Mode(1920, 1080))
+
+    def test_monitors_normalized_to_framebuffer_origin(self):
+        mons = DisplayManager(backend=FakeDisplay(MONITOR, Mode(3840, 2160)),
+                              state_file=Path(tempfile.gettempdir()) / "cadpad-none.json").monitors()
+        self.assertEqual([(m["x"], m["y"], m["primary"]) for m in mons], [(1920, 0, True), (0, 200, False)])
 
     def test_no_modes(self):
         self.assertIsNone(pick_mode([], 1.4, 1600))
@@ -105,6 +114,15 @@ class ManagerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fake.cur.width, 1600)
         self.assertEqual(len(self.fake.applied), 1)
 
+    async def test_per_monitor_request_and_restore(self):
+        dm = self.manager()
+        dm.session_started()
+        dm.request(*IPAD_11, 1.5, "\\\\.\\DISPLAY2")
+        self.assertEqual(self.fake.applied[-1][1], "\\\\.\\DISPLAY2")
+        dm.session_ended()
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.fake.applied[-1], (Mode(3840, 2160, 60), "\\\\.\\DISPLAY2"))
+
     def test_recovers_after_abrupt_exit(self):
         dm = self.manager()
         dm.request(*IPAD_11, 1.5)     # bridge "crashes" here: state file stays
@@ -127,6 +145,10 @@ class ManagerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await r.json())["mode"], "1600x1200@60Hz")
         r = await c.post("/display", json={"nope": 1})
         self.assertEqual(r.status, 400)
+        r = await c.post("/display", json={"width": 1, "height": 1, "device": "\\\\.\\EVIL"})
+        self.assertEqual(r.status, 400)
+        r = await c.get("/monitors")
+        self.assertEqual(len((await r.json())["monitors"]), 2)
 
 
 if __name__ == "__main__":

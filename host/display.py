@@ -1,9 +1,13 @@
-"""Match the Windows display resolution to the iPad while CADPad is connected.
+"""Windows displays: list monitors, and match a monitor's resolution to the iPad.
 
 TightVNC shares the desktop at whatever resolution Windows is using, so the
-bridge changes the primary display's mode itself (ChangeDisplaySettingsEx)
-and puts the original mode back when the last iPad disconnects or the bridge
-stops. The change is not saved to the registry, so a reboot also restores it.
+bridge changes the display mode itself (ChangeDisplaySettingsEx) and puts the
+original mode back when the last iPad disconnects or the bridge stops. The
+change is not saved to the registry, so a reboot also restores it.
+
+With several monitors, TightVNC sends the whole virtual desktop as one wide
+picture; list_monitors() tells the iPad where each monitor sits in it, so the
+iPad can show one monitor at a time.
 """
 
 from __future__ import annotations
@@ -19,6 +23,16 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 log = logging.getLogger("cadpad")
+
+if sys.platform == "win32":
+    # Physical pixels everywhere (what TightVNC captures), not DPI-scaled ones.
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            pass
 
 
 @dataclass(frozen=True)
@@ -51,6 +65,17 @@ def pick_mode(modes: list[Mode], aspect: float, target_width: float) -> Mode | N
         return (round(shape * 4 + size, 3), -m.freq)
 
     return min(cands, key=score)
+
+
+def normalize_monitors(mons: list[dict]) -> list[dict]:
+    """Shift monitor rects so the virtual desktop's top-left is (0, 0), which is
+    where TightVNC's framebuffer starts. Primary first, then left to right."""
+    if not mons:
+        return []
+    x0 = min(m["x"] for m in mons)
+    y0 = min(m["y"] for m in mons)
+    out = [{**m, "x": m["x"] - x0, "y": m["y"] - y0} for m in mons]
+    return sorted(out, key=lambda m: (not m["primary"], m["x"], m["y"]))
 
 
 # ---------------------------------------------------------------------------
@@ -91,14 +116,27 @@ class DEVMODEW(ctypes.Structure):
     ]
 
 
+class RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_int32), ("top", ctypes.c_int32),
+                ("right", ctypes.c_int32), ("bottom", ctypes.c_int32)]
+
+
+class MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("rcMonitor", RECT), ("rcWork", RECT),
+                ("dwFlags", ctypes.c_uint32), ("szDevice", ctypes.c_uint16 * 32)]
+
+
 ENUM_CURRENT_SETTINGS = 0xFFFFFFFF
 DM_BITSPERPEL = 0x00040000
 DM_PELSWIDTH = 0x00080000
 DM_PELSHEIGHT = 0x00100000
 DM_DISPLAYFREQUENCY = 0x00400000
 DISP_CHANGE_SUCCESSFUL = 0
-DISP_CHANGE_RESTART = 1
-CDS_UPDATEREGISTRY = 0x1  # not used: changes stay temporary on purpose
+MONITORINFOF_PRIMARY = 1
+
+
+def _wstr(arr) -> str:
+    return "".join(chr(c) for c in arr).split("\0", 1)[0]
 
 
 class WindowsDisplay:
@@ -107,42 +145,66 @@ class WindowsDisplay:
         self.user32.EnumDisplaySettingsW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.POINTER(DEVMODEW)]
         self.user32.ChangeDisplaySettingsExW.argtypes = [
             ctypes.c_wchar_p, ctypes.POINTER(DEVMODEW), ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
-        # Per-monitor DPI awareness so we see real pixels, not scaled ones.
-        try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        except (AttributeError, OSError):
-            pass
+        self.user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(MONITORINFOEXW)]
 
     def _dm(self) -> DEVMODEW:
         dm = DEVMODEW()
         dm.dmSize = ctypes.sizeof(DEVMODEW)
         return dm
 
-    def current(self) -> Mode:
+    def monitors(self) -> list[dict]:
+        found = []
+        proc_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                                    ctypes.POINTER(RECT), ctypes.c_void_p)
+
+        def cb(hmon, hdc, rect, data):
+            mi = MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
+            if self.user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                r = mi.rcMonitor
+                found.append({"device": _wstr(mi.szDevice), "x": r.left, "y": r.top,
+                              "w": r.right - r.left, "h": r.bottom - r.top,
+                              "primary": bool(mi.dwFlags & MONITORINFOF_PRIMARY)})
+            return 1
+
+        self.user32.EnumDisplayMonitors(None, None, proc_t(cb), None)
+        return found
+
+    def current(self, device: str | None = None) -> Mode:
         dm = self._dm()
-        self.user32.EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, ctypes.byref(dm))
+        self.user32.EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, ctypes.byref(dm))
         return Mode(dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency, dm.dmBitsPerPel)
 
-    def modes(self) -> list[Mode]:
+    def modes(self, device: str | None = None) -> list[Mode]:
         out, i = set(), 0
         while True:
             dm = self._dm()
-            if not self.user32.EnumDisplaySettingsW(None, i, ctypes.byref(dm)):
+            if not self.user32.EnumDisplaySettingsW(device, i, ctypes.byref(dm)):
                 break
             out.add(Mode(dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency, dm.dmBitsPerPel))
             i += 1
         return sorted(out, key=lambda m: (m.width, m.height, m.freq))
 
-    def apply(self, m: Mode) -> bool:
+    def apply(self, m: Mode, device: str | None = None) -> bool:
         dm = self._dm()
         dm.dmPelsWidth, dm.dmPelsHeight = m.width, m.height
         dm.dmDisplayFrequency, dm.dmBitsPerPel = m.freq, m.bpp
         dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL
-        r = self.user32.ChangeDisplaySettingsExW(None, ctypes.byref(dm), None, 0, None)
+        r = self.user32.ChangeDisplaySettingsExW(device, ctypes.byref(dm), None, 0, None)
         if r != DISP_CHANGE_SUCCESSFUL:
-            log.warning("Windows refused display mode %s (code %s)", m, r)
+            log.warning("Windows refused display mode %s on %s (code %s)", m, device or "primary", r)
             return False
         return True
+
+
+def _make_backend():
+    if sys.platform != "win32":
+        return None
+    try:
+        return WindowsDisplay()
+    except OSError as e:
+        log.warning("Display control unavailable: %s", e)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -150,42 +212,57 @@ class WindowsDisplay:
 # ---------------------------------------------------------------------------
 
 class DisplayManager:
-    """Changes the resolution for connected iPads and restores it afterwards."""
+    """Changes resolutions for connected iPads and restores them afterwards."""
 
     RESTORE_DELAY = 20.0  # seconds; survives quick reconnects without flicker
 
     def __init__(self, enabled: bool = True, backend=None, state_file: Path | None = None):
         self.enabled = enabled
-        # Remembers the original mode on disk, so closing the bridge window
+        self.backend = backend if backend is not None else _make_backend()
+        # Remembers the original modes on disk, so closing the bridge window
         # abruptly (no clean exit) still gets the resolution back next start.
         self.state_file = state_file or Path(__file__).resolve().parent / ".display-original.json"
-        self.backend = backend
-        if enabled and backend is None and sys.platform == "win32":
-            try:
-                self.backend = WindowsDisplay()
-            except OSError as e:
-                log.warning("Display control unavailable: %s", e)
-        self.original: Mode | None = None
+        self.originals: dict[str, Mode] = {}  # device ("" = primary) -> mode
         self.sessions = 0
         self._restore_task: asyncio.Task | None = None
-        if self.backend is not None:
+        if self.enabled and self.backend is not None:
             self._recover()
         atexit.register(self.restore)
-
-    def _recover(self):
-        try:
-            saved = Mode(**json.loads(self.state_file.read_text()))
-        except (OSError, ValueError, TypeError):
-            return
-        log.info("restoring the resolution left over from last time: %s", saved)
-        self.original = saved
-        self.restore()
 
     @property
     def available(self) -> bool:
         return self.enabled and self.backend is not None
 
-    def request(self, width: float, height: float, scale: float) -> dict:
+    def monitors(self) -> list[dict]:
+        if self.backend is None or not hasattr(self.backend, "monitors"):
+            return []
+        try:
+            return normalize_monitors(self.backend.monitors())
+        except OSError as e:
+            log.warning("Could not list monitors: %s", e)
+            return []
+
+    def _save(self):
+        try:
+            if self.originals:
+                self.state_file.write_text(json.dumps({d: asdict(m) for d, m in self.originals.items()}))
+            else:
+                self.state_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _recover(self):
+        try:
+            data = json.loads(self.state_file.read_text())
+            saved = {d: Mode(**m) for d, m in data.items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return
+        log.info("restoring resolutions left over from last time: %s",
+                 ", ".join(f"{d or 'primary'} {m}" for d, m in saved.items()))
+        self.originals = saved
+        self.restore()
+
+    def request(self, width: float, height: float, scale: float, device: str | None = None) -> dict:
         if not self.enabled:
             return {"ok": False, "reason": "disabled on the PC (--no-resize)"}
         if self.backend is None:
@@ -193,21 +270,20 @@ class DisplayManager:
         if width <= 0 or height <= 0:
             return {"ok": False, "reason": "bad size"}
         self._cancel_restore()
-        cur = self.backend.current()
-        mode = pick_mode(self.backend.modes(), width / height, width * max(0.5, min(scale, 4.0)))
+        dev = device or None
+        cur = self.backend.current(dev)
+        mode = pick_mode(self.backend.modes(dev), width / height, width * max(0.5, min(scale, 4.0)))
         if mode is None:
             return {"ok": False, "reason": "no usable display modes"}
         if (mode.width, mode.height) == (cur.width, cur.height):
             return {"ok": True, "mode": str(cur), "changed": False}
-        if self.original is None:
-            self.original = cur
-            try:
-                self.state_file.write_text(json.dumps(asdict(cur)))
-            except OSError:
-                pass
-        if not self.backend.apply(mode):
+        key = device or ""
+        if key not in self.originals:
+            self.originals[key] = cur
+            self._save()
+        if not self.backend.apply(mode, dev):
             return {"ok": False, "reason": f"Windows refused {mode}"}
-        log.info("display set to %s for the iPad (was %s)", mode, self.original)
+        log.info("%s set to %s for the iPad (was %s)", device or "display", mode, self.originals[key])
         return {"ok": True, "mode": str(mode), "changed": True}
 
     def session_started(self):
@@ -216,7 +292,7 @@ class DisplayManager:
 
     def session_ended(self):
         self.sessions = max(0, self.sessions - 1)
-        if self.sessions == 0 and self.original is not None:
+        if self.sessions == 0 and self.originals:
             self._cancel_restore()
             try:
                 self._restore_task = asyncio.get_running_loop().create_task(self._restore_later())
@@ -234,11 +310,10 @@ class DisplayManager:
         self._restore_task = None
 
     def restore(self):
-        if self.original is not None and self.backend is not None:
-            if self.backend.apply(self.original):
-                log.info("display restored to %s", self.original)
-            self.original = None
-            try:
-                self.state_file.unlink()
-            except OSError:
-                pass
+        if self.backend is None:
+            return
+        for key, mode in list(self.originals.items()):
+            if self.backend.apply(mode, key or None):
+                log.info("%s restored to %s", key or "display", mode)
+        self.originals.clear()
+        self._save()

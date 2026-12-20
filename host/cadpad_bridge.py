@@ -195,12 +195,25 @@ async def display_handler(request: web.Request) -> web.Response:
         body = await request.json()
         w, h = float(body["width"]), float(body["height"])
         scale = float(body.get("scale", 1.5))
-    except (ValueError, KeyError, TypeError):
-        raise web.HTTPBadRequest(text="expected {width, height, scale}")
-    result = request.app[DISPLAY].request(w, h, scale)
+        device = body.get("device") or None
+        if device is not None and not isinstance(device, str):
+            raise TypeError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="expected {width, height, scale, device?}")
+    known = {m["device"] for m in request.app[DISPLAY].monitors()}
+    if device and device not in known:
+        raise web.HTTPBadRequest(text="unknown monitor")
+    result = request.app[DISPLAY].request(w, h, scale, device)
     if not result.get("ok"):
         log.info("resolution matching skipped: %s", result.get("reason"))
     return web.json_response(result)
+
+
+async def monitors_handler(request: web.Request) -> web.Response:
+    """Where each monitor sits in the VNC picture (virtual desktop coordinates)."""
+    return web.json_response({"monitors": request.app[DISPLAY].monitors(),
+                              "resize": request.app[DISPLAY].available},
+                             headers={"Cache-Control": "no-store"})
 
 
 async def status_handler(request: web.Request) -> web.Response:
@@ -225,6 +238,7 @@ def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
     app.router.add_get("/status", status_handler)
     app.router.add_post("/clientlog", client_log)
     app.router.add_post("/display", display_handler)
+    app.router.add_get("/monitors", monitors_handler)
     app.router.add_get("/", index)
     app.router.add_static("/", client_dir, show_index=False, follow_symlinks=False)
     return app
