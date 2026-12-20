@@ -129,7 +129,7 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
         # Pointer events are tiny; send them right away.
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     log.info("session start %s -> %s:%s", peer, host, port)
-    await fix_session(request.app)
+    await fix_session(request.app, peer)
     request.app[DISPLAY].session_started()
     request.app[VIRTUAL].session_started()
 
@@ -165,7 +165,10 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
         await asyncio.sleep(STALL_SECONDS)
         if received == 12 and head.startswith(b"RFB ") and sent >= 12:
             log.warning("the VNC server stopped answering after its greeting")
-            await restart_vnc(request.app)
+            if windows_util.session_state() == "remote":
+                log.warning("that's because Windows is in Remote Desktop; the iPad can bring it back")
+            else:
+                await restart_vnc(request.app)
             await ws.close(code=1011, message=b"VNC server stalled")
 
     pump = asyncio.create_task(vnc_to_ws())
@@ -217,20 +220,24 @@ async def restart_vnc(app: web.Application) -> None:
         await asyncio.sleep(3)   # let it start listening before the iPad retries
 
 
-async def fix_session(app: web.Application) -> None:
-    """A Windows session left over from Remote Desktop is invisible to VNC:
-    put it back on the PC's own screen (signed in) when the iPad connects."""
+async def fix_session(app: web.Application, peer: str | None = None) -> None:
+    """A Windows session in Remote Desktop is invisible to VNC: put it back on
+    the PC's own screen (signed in) when the iPad connects, if Remote Desktop
+    was closed or is open on this same iPad."""
     if not app[FIXES].get("enabled"):
         return
     state = windows_util.session_state()
-    if state == "disconnected":
-        log.warning("Windows was left in a closed Remote Desktop session; moving it back to the PC's screen")
+    same_device = state == "remote" and peer and windows_util.rdp_client_ip() == peer
+    if state == "disconnected" or same_device:
+        log.warning("Windows is in %s; moving it back to the PC's screen",
+                    "Remote Desktop on this same iPad" if same_device else "a closed Remote Desktop session")
         ok, out = await asyncio.to_thread(windows_util.move_session_to_console)
         (log.info if ok else log.warning)("move to the PC's screen %s %s", "done" if ok else "failed:", out)
         if ok:
             await asyncio.sleep(2)
     elif state == "remote":
-        log.warning("Windows is in use over Remote Desktop, so VNC only sees the sign-in screen")
+        log.warning("Windows is in use over Remote Desktop from %s, so VNC only sees the sign-in screen",
+                    windows_util.rdp_client_ip() or "another device")
 
 
 async def console_handler(request: web.Request) -> web.Response:
@@ -239,6 +246,30 @@ async def console_handler(request: web.Request) -> web.Response:
     ok, out = await asyncio.to_thread(windows_util.move_session_to_console)
     (log.info if ok else log.warning)("move to the PC's screen %s %s", "done" if ok else "failed:", out)
     return web.json_response({"ok": ok, "reason": "" if ok else out})
+
+
+class RecentLog(logging.Handler):
+    """The last lines of the bridge's log, for /log (read it on the iPad
+    instead of over Remote Desktop, which takes the screen away from VNC)."""
+
+    def __init__(self, size: int = 400):
+        super().__init__()
+        self.lines: list[str] = []
+        self.size = size
+        self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
+
+    def emit(self, record):
+        self.lines.append(self.format(record))
+        del self.lines[:-self.size]
+
+
+RECENT = RecentLog()
+log.addHandler(RECENT)
+
+
+async def log_handler(request: web.Request) -> web.Response:
+    return web.Response(text="\n".join(RECENT.lines[::-1]) or "(nothing logged yet)",
+                        headers={"Cache-Control": "no-store"})
 
 
 def describe(data: bytes) -> str:
@@ -385,6 +416,7 @@ def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
     app.router.add_get("/monitors", monitors_handler)
     app.router.add_post("/bringhere", bring_here_handler)
     app.router.add_post("/console", console_handler)
+    app.router.add_get("/log", log_handler)
     app.router.add_get("/", index)
     app.router.add_static("/", client_dir, show_index=False, follow_symlinks=False)
     return app

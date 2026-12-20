@@ -294,3 +294,5 @@ legend { padding: 0 6px; font-weight: 600; }
 .buttons { display: flex; gap: 8px; flex-wrap: wrap; }
 .buttons .spacer { flex: 1; }
 details summary { color: var(--muted); cursor: pointer; margin-bottom: 8px; }
+
+.hint a { color: var(--accent); }

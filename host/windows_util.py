@@ -167,3 +167,32 @@ def restart_vnc_service() -> tuple[bool, str]:
                             f"Restart-Service -Name {name} -Force"], timeout=60)
             return ok, f"{name}: {out or 'restarted'}"
     return False, "no VNC service found"
+
+
+def rdp_client_ip() -> str | None:
+    """IPv4 address of the device connected to this session over Remote
+    Desktop, or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        w = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        w.WTSQuerySessionInformationW.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int,
+                                                  ctypes.POINTER(ctypes.c_void_p),
+                                                  ctypes.POINTER(ctypes.c_uint32)]
+        w.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+        sid = ctypes.c_uint32(0)
+        k.ProcessIdToSessionId(k.GetCurrentProcessId(), ctypes.byref(sid))
+        buf, n = ctypes.c_void_p(), ctypes.c_uint32(0)
+        if not w.WTSQuerySessionInformationW(None, sid.value, 14, ctypes.byref(buf), ctypes.byref(n)):
+            return None  # 14 = WTSClientAddress
+        try:
+            raw = ctypes.string_at(buf, min(n.value, 24))
+        finally:
+            w.WTSFreeMemory(buf)
+        family = int.from_bytes(raw[0:4], "little")
+        if family != 2:  # AF_INET
+            return None
+        return ".".join(str(b) for b in raw[6:10])
+    except (OSError, AttributeError, ValueError):
+        return None

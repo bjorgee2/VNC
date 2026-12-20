@@ -225,8 +225,11 @@ To switch this off on the PC, start the bridge with `--no-virtual`.
 - **Remote Desktop and VNC don't mix.** VNC only sees the PC's own screen.
   While Windows is in a Remote Desktop session, the iPad offers *Bring Windows
   here*, which ends Remote Desktop and leaves you signed in on the PC. If a
-  Remote Desktop session was closed but not signed out, the bridge brings
-  Windows back by itself when the iPad connects.
+  Remote Desktop session was closed but not signed out, or is open on the same
+  iPad (the Windows App in the background), the bridge brings Windows back by
+  itself when the iPad connects.
+- **PC log on the iPad.** Tap *PC log* in the connect screen or in Settings to
+  read the bridge window from the iPad, without Remote Desktop.
 - **Stuck at "Connecting…".** TightVNC sometimes greets and then stops
   answering, usually after Remote Desktop was used. The bridge notices and
   restarts the TightVNC service (at most every 90 seconds), and the iPad retries.

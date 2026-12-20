@@ -64,6 +64,8 @@
     </details>
     <p class="error" role="alert"></p>
     <button type="submit" class="primary">Connect</button>
+    <p class="hint"><a href="log" target="_blank">PC log</a>: what the bridge on the PC sees.
+      Check it here rather than over Remote Desktop, which takes the screen away from VNC.</p>
   </form>
 </dialog>
 
@@ -108,6 +110,7 @@
 
     <fieldset>
       <legend>Picture</legend>
+      <p class="hint"><a href="log" target="_blank">PC log</a> (what the bridge on the PC sees)</p>
       <label>Quality when still (0–9) <input name="quality" type="number" min="0" max="9" step="1"></label>
       <label class="check"><input type="checkbox" name="lossless"> Lossless when still (sharpest text)</label>
       <label>Quality while moving (0–9) <input name="navQuality" type="number" min="0" max="9" step="1"></label>

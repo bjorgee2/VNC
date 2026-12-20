@@ -397,6 +397,20 @@ function refreshLayout() {
     }
 }
 
+// While Remote Desktop has Windows, VNC can't connect at all, so ask the
+// bridge directly instead of waiting for a picture.
+async function checkSession() {
+    if (settings.url.trim()) return;
+    try {
+        const d = await (await fetch('monitors', { cache: 'no-store' })).json();
+        if (d.session === 'remote') {
+            screens.session = 'remote';
+            $('#rdp').hidden = false;
+            setStatus('Windows is in Remote Desktop: tap “Bring Windows here”', 'warn');
+        }
+    } catch { /* bridge unreachable: the connection error says so */ }
+}
+
 async function refreshMonitors() {
     if (!connected || settings.url.trim()) return;
     try {
@@ -800,7 +814,12 @@ function buildNumpad() {
         try {
             const r = await fetch('console', { method: 'POST' });
             const out = await r.json();
-            if (out.ok) { $('#rdp').hidden = true; flash('Windows is back on the PC screen'); }
+            if (out.ok) {
+                $('#rdp').hidden = true;
+                screens.session = 'console';
+                flash('Windows is back on the PC screen');
+                if (!connected) { clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 1500); }
+            }
             else { flash(`Could not move Windows: ${out.reason || 'unknown error'}`); diagInfo(`console move failed: ${out.reason}`); }
         } catch (err) { flash(`Could not move Windows: ${err}`); }
         setTimeout(refreshMonitors, 1500);
@@ -897,6 +916,7 @@ function connect() {
     if (rfb) { try { rfb.disconnect(); } catch { /* ignore */ } }
     screenEl.replaceChildren();
     setStatus('Connecting…');
+    checkSession();
     const url = settings.url.trim() || defaultUrl();
     rfb = new RFB(screenEl, url, {
         credentials: settings.password ? { password: settings.password } : undefined,
@@ -934,6 +954,7 @@ function connect() {
         } else {
             failures++;
             setStatus('Connection lost, retrying…', 'warn');
+            checkSession();
             explainFailure().then(({ why, fatal }) => {
                 if (userDisconnected) return;
                 if (fatal && failures >= 2) {

@@ -161,6 +161,34 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         r = await c.post("/display", json={"width": 1000, "height": 700, "scale": 1, "mode": "virtual"})
         self.assertEqual((await r.json())["reason"], "remote")
 
+    async def test_same_ipad_remote_desktop_is_moved_back(self):
+        wu = cadpad_bridge.windows_util
+        saved = (wu.session_state, wu.rdp_client_ip, wu.move_session_to_console)
+        self.addCleanup(lambda: (setattr(wu, "session_state", saved[0]), setattr(wu, "rdp_client_ip", saved[1]),
+                                 setattr(wu, "move_session_to_console", saved[2])))
+        moves = []
+        wu.session_state = lambda: "remote"
+        wu.move_session_to_console = lambda: (moves.append(1), (True, ""))[1]
+        c = await self.client(fixes=True)
+
+        wu.rdp_client_ip = lambda: "10.9.9.9"          # someone else's Remote Desktop: leave it
+        ws = await c.ws_connect("/websockify", protocols=("binary",))
+        await ws.receive()
+        await ws.close()
+        self.assertEqual(moves, [])
+
+        wu.rdp_client_ip = lambda: "127.0.0.1"         # the same device as the iPad
+        ws = await c.ws_connect("/websockify", protocols=("binary",))
+        await ws.receive()
+        await ws.close()
+        self.assertEqual(moves, [1])
+
+    async def test_log_page(self):
+        c = await self.client()
+        cadpad_bridge.log.warning("hello from the test")
+        r = await c.get("/log")
+        self.assertIn("hello from the test", await r.text())
+
     def test_parse_target(self):
         self.assertEqual(cadpad_bridge.parse_target("localhost:5901"), ("localhost", 5901))
         self.assertEqual(cadpad_bridge.parse_target("[::1]:5900"), ("::1", 5900))
