@@ -89,6 +89,13 @@ try {
     await page.click('#rail button[data-ui="screens"]');
     await page.click('#popover button:has-text("iPad screen")');
     await sleep(200);
+    const vp = await page.evaluate(() => {
+        const c = document.querySelector('#screen canvas'), d = window.cadpad.rfb._display;
+        return { canvas: [c.width, c.height], fb: [d.width, d.height] };
+    });
+    assert.ok(vp.canvas[0] < vp.fb[0] && vp.canvas[1] < vp.fb[1] + 1, `only the shown monitor is drawn: ${JSON.stringify(vp)}`);
+    if (shots) await page.screenshot({ path: path.join(shots, 'ipad-screen.png') });
+    console.log('ok  only the shown monitor is drawn, at full resolution', JSON.stringify(vp));
 
 
     // Lock the PC: the iPad jumps to the main screen (sign-in), then back.

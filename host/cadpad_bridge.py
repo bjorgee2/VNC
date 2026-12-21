@@ -570,8 +570,9 @@ def main(argv: list[str] | None = None) -> None:
                    help="never change the PC's display resolution to match the iPad")
     p.add_argument("--no-virtual", action="store_true",
                    help="never create a virtual monitor for the iPad")
-    p.add_argument("--no-share", action="store_true",
-                   help="send the iPad the whole desktop instead of only the monitor it shows")
+    p.add_argument("--share", action="store_true",
+                   help="ask TightVNC to send only the monitor the iPad shows (needs its control "
+                        "interface; the iPad crops the whole desktop sharply without it)")
     p.add_argument("--no-fixes", action="store_true",
                    help="don't restart a stuck VNC service or move Windows back from Remote Desktop")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -598,7 +599,7 @@ def main(argv: list[str] | None = None) -> None:
     allow = None if a.allow_any else (a.allow or DEFAULT_ALLOW)
     display = DisplayManager(enabled=not a.no_resize)
     virtual = VirtualMonitorManager(display, enabled=not a.no_virtual)
-    share = VncShare(enabled=sys.platform == "win32" and not a.no_share)
+    share = VncShare(enabled=sys.platform == "win32" and a.share)
     atexit.register(virtual.shutdown)
     atexit.register(share.reset)        # runs first: whole desktop again
     app = make_app(parse_target(a.vnc), client_dir, allow, display, virtual,

@@ -128,18 +128,47 @@ function setStatus(text, kind = '') {
 // Coordinate mapping: client px <-> remote framebuffer px
 // ---------------------------------------------------------------------------
 
+// noVNC keeps the whole remote desktop (all monitors: 11520 px wide with
+// three 4K screens) in memory, and its on-screen canvas shows one rectangle
+// of it, its "viewport", at full resolution. We point the viewport at the
+// monitor being shown, so Safari only ever draws one monitor: sharp, and
+// never too big for it.
 function canvas() { return screenEl.querySelector('canvas'); }
+
+// The whole remote desktop's size.
+function fbSize() {
+    const d = rfb?._display;
+    return d && d.width ? { w: d.width, h: d.height } : null;
+}
+
+// The part of the remote desktop on screen.
+function shownRegion() {
+    const fb = fbSize();
+    if (!fb) return null;
+    return focusMonitor() || { x: 0, y: 0, w: fb.w, h: fb.h };
+}
+
+function applyViewport() {
+    const d = rfb?._display;
+    const r = shownRegion();
+    if (!d || !r) return;
+    d._clipViewport = true;                 // (the setter would reset the position)
+    d.viewportChangeSize(r.w, r.h);
+    const vp = d._viewportLoc;
+    d.viewportChangePos(r.x - vp.x, r.y - vp.y);
+    d.autoscale(stage.clientWidth, stage.clientHeight);
+}
 
 function toRemote(x, y) {
     const c = canvas();
-    if (!c || !c.width) return null;
+    const m = shownRegion();
+    if (!c || !m) return null;
     const r = c.getBoundingClientRect();
-    const fx = Math.round((x - r.left) / r.width * c.width);
-    const fy = Math.round((y - r.top) / r.height * c.height);
+    if (!r.width) return null;
+    const fx = Math.round(m.x + (x - r.left) / r.width * m.w);
+    const fy = Math.round(m.y + (y - r.top) / r.height * m.h);
     // Stay on the monitor being shown, never stray onto a hidden one.
-    const m = focusMonitor();
-    const [x0, y0, x1, y1] = m ? [m.x, m.y, m.x + m.w - 1, m.y + m.h - 1] : [0, 0, c.width - 1, c.height - 1];
-    return { x: Math.max(x0, Math.min(x1, fx)), y: Math.max(y0, Math.min(y1, fy)) };
+    return { x: Math.max(m.x, Math.min(m.x + m.w - 1, fx)), y: Math.max(m.y, Math.min(m.y + m.h - 1, fy)) };
 }
 
 // Visible part of the remote screen in client px (for orbit re-gripping).
@@ -274,9 +303,8 @@ function setPictureMode(moving) {
 
 // Ask for the shown monitor (or the whole picture) again, not just changes.
 function refreshPicture() {
-    const c = canvas();
-    if (!rfb || !connected || !c || !c.width) return;
-    const m = focusMonitor() || { x: 0, y: 0, w: c.width, h: c.height };
+    const m = shownRegion();
+    if (!rfb || !connected || !m) return;
     RFB.messages.fbUpdateRequest(rfb._sock, false, m.x, m.y, m.w, m.h);
 }
 
@@ -312,10 +340,11 @@ function focusMonitor() {
 // server captures at a different scale (display scaling), scale the layout
 // uniformly as long as the overall shape matches.
 function mapMonitors() {
-    const c = canvas();
+    const fb = fbSize();
+    const c = fb && { width: fb.w, height: fb.h };
     const list = screens.list;
     screens.mapped = [];
-    if (!c || !c.width || list.length < 2) return false;
+    if (!c || list.length < 2) return false;
     const W = Math.max(...list.map((m) => m.x + m.w));
     const H = Math.max(...list.map((m) => m.y + m.h));
     const kx = c.width / W, ky = c.height / H;
@@ -350,10 +379,7 @@ function chooseFocus() {
 function regionLayout() {
     const c = canvas();
     if (!c || !c.width || !c.clientWidth) return null;
-    const k = c.clientWidth / c.width;
-    const m = focusMonitor();
-    if (!m) return { x: c.offsetLeft, y: c.offsetTop, w: c.clientWidth, h: c.clientHeight };
-    return { x: c.offsetLeft + m.x * k, y: c.offsetTop + m.y * k, w: m.w * k, h: m.h * k };
+    return { x: c.offsetLeft, y: c.offsetTop, w: c.clientWidth, h: c.clientHeight };
 }
 
 function fitScale(R) {
@@ -362,7 +388,7 @@ function fitScale(R) {
 
 function applyLocal() {
     const R = regionLayout();
-    if (!R) { view.style.transform = ''; view.style.clipPath = ''; return; }
+    if (!R) { view.style.transform = ''; return; }
     const W = stage.clientWidth, H = stage.clientHeight;
     const s0 = fitScale(R);
     local.s = Math.max(s0, Math.min(s0 * 8, local.s));
@@ -373,9 +399,6 @@ function applyLocal() {
     local.tx = cw <= W + 0.5 ? (W - cw) / 2 - R.x * s : Math.min(-R.x * s, Math.max(W - (R.x + R.w) * s, local.tx));
     local.ty = ch <= H + 0.5 ? (H - ch) / 2 - R.y * s : Math.min(-R.y * s, Math.max(H - (R.y + R.h) * s, local.ty));
     view.style.transform = `translate(${local.tx}px, ${local.ty}px) scale(${s})`;
-    view.style.clipPath = focusMonitor()
-        ? `inset(${R.y}px ${view.clientWidth - R.x - R.w}px ${view.clientHeight - R.y - R.h}px ${R.x}px)`
-        : '';
     $('#reset-zoom').hidden = s <= s0 * 1.001;
     hideMarker();
 }
@@ -388,12 +411,13 @@ function resetView() {
 
 // Re-fit when the picture size, the stage or the shown monitor changes.
 function refreshLayout() {
-    const c = canvas();
+    const fb = fbSize();
     screens.focus = chooseFocus();
-    const key = [c?.width, c?.height, c?.clientWidth, stage.clientWidth, stage.clientHeight, screens.focus,
+    const key = [fb?.w, fb?.h, stage.clientWidth, stage.clientHeight, screens.focus,
         screens.list.map((m) => `${m.device}:${m.x},${m.y},${m.w},${m.h}`).join('|'), screens.virtual, screens.shared].join();
     if (key !== screens.key) {
         screens.key = key;
+        applyViewport();
         resetView();
         renderRail();
     }
@@ -968,6 +992,8 @@ function connect() {
     // noVNC fits the picture to the iPad. (Drawing it at full size instead
     // made Safari show nothing for a multi-monitor desktop: too big.)
     rfb.scaleViewport = true;
+    rfb._updateClip = () => applyViewport();   // we choose what's on screen
+    rfb._updateScale = () => {};
     rfb.clipViewport = false;
     rfb.resizeSession = false;
     rfb.focusOnClick = false;
@@ -979,8 +1005,8 @@ function connect() {
         connected = true;
         clearTimeout(connectWatch);
         failures = 0;
-        const c = canvas();
-        diagInfo(`connected: picture ${c?.width}x${c?.height}, iPad view ${stage.clientWidth}x${stage.clientHeight}, ` +
+        const fb = fbSize();
+        diagInfo(`connected: picture ${fb?.w}x${fb?.h}, iPad view ${stage.clientWidth}x${stage.clientHeight}, ` +
             `screen mode ${settings.displayMode}`);
         sendScreenChoice().then(refreshMonitors).then(() => requestDisplay(true));
         setPictureMode(false);
