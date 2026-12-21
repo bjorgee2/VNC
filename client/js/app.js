@@ -939,10 +939,9 @@ function connect() {
         credentials: settings.password ? { password: settings.password } : undefined,
         wsProtocols: ['binary'],
     });
-    // Draw the picture at its own size and scale it with #view's transform:
-    // letting noVNC shrink it first, then zooming into one monitor, blurs it.
-    rfb.scaleViewport = false;
-    screenEl.style.overflow = 'hidden';
+    // noVNC fits the picture to the iPad. (Drawing it at full size instead
+    // made Safari show nothing for a multi-monitor desktop: too big.)
+    rfb.scaleViewport = true;
     rfb.clipViewport = false;
     rfb.resizeSession = false;
     rfb.focusOnClick = false;
