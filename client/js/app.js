@@ -128,53 +128,18 @@ function setStatus(text, kind = '') {
 // Coordinate mapping: client px <-> remote framebuffer px
 // ---------------------------------------------------------------------------
 
-// noVNC draws the whole remote desktop (all monitors, e.g. 11520 px wide) into
-// its own canvas, which stays hidden: Safari can't show a canvas that large
-// sharply, or at all. The shown part (one monitor) is copied at full
-// resolution into #crop, which is what's on screen.
 function canvas() { return screenEl.querySelector('canvas'); }
-const cropEl = $('#crop');
-const cropCtx = cropEl.getContext('2d');
-const MAX_CROP = 4096;    // px per side; bigger regions are copied scaled down
-let cropRegion = null;    // the shown part of the remote desktop, in its px
-
-function sizeCrop() {
-    const c = canvas();
-    if (!c || !c.width) { cropRegion = null; return; }
-    const m = focusMonitor() || { x: 0, y: 0, w: c.width, h: c.height };
-    const k = Math.min(1, MAX_CROP / Math.max(m.w, m.h));
-    const pw = Math.max(1, Math.round(m.w * k)), ph = Math.max(1, Math.round(m.h * k));
-    if (cropEl.width !== pw || cropEl.height !== ph) { cropEl.width = pw; cropEl.height = ph; }
-    // Laid out fitted to the stage; local zoom scales #view from there.
-    const q = Math.min(stage.clientWidth / pw, stage.clientHeight / ph);
-    cropEl.style.width = `${pw * q}px`;
-    cropEl.style.height = `${ph * q}px`;
-    cropRegion = { x: m.x, y: m.y, w: m.w, h: m.h };
-    drawCrop();
-}
-
-function drawCrop() {
-    const c = canvas();
-    if (!c || !cropRegion) return;
-    const m = cropRegion;
-    cropCtx.drawImage(c, m.x, m.y, m.w, m.h, 0, 0, cropEl.width, cropEl.height);
-}
-
-let cropQueued = false;
-function cropChanged() {
-    if (cropQueued) return;
-    cropQueued = true;
-    requestAnimationFrame(() => { cropQueued = false; drawCrop(); });
-}
 
 function toRemote(x, y) {
-    const m = cropRegion;
-    if (!m) return null;
-    const r = cropEl.getBoundingClientRect();
-    const fx = Math.round(m.x + (x - r.left) / r.width * m.w);
-    const fy = Math.round(m.y + (y - r.top) / r.height * m.h);
-    // Stay on the part being shown, never stray onto a hidden monitor.
-    return { x: Math.max(m.x, Math.min(m.x + m.w - 1, fx)), y: Math.max(m.y, Math.min(m.y + m.h - 1, fy)) };
+    const c = canvas();
+    if (!c || !c.width) return null;
+    const r = c.getBoundingClientRect();
+    const fx = Math.round((x - r.left) / r.width * c.width);
+    const fy = Math.round((y - r.top) / r.height * c.height);
+    // Stay on the monitor being shown, never stray onto a hidden one.
+    const m = focusMonitor();
+    const [x0, y0, x1, y1] = m ? [m.x, m.y, m.x + m.w - 1, m.y + m.h - 1] : [0, 0, c.width - 1, c.height - 1];
+    return { x: Math.max(x0, Math.min(x1, fx)), y: Math.max(y0, Math.min(y1, fy)) };
 }
 
 // Visible part of the remote screen in client px (for orbit re-gripping).
@@ -381,8 +346,12 @@ function chooseFocus() {
 
 // The shown region in #view's own (untransformed) coordinates.
 function regionLayout() {
-    if (!cropRegion || !cropEl.offsetWidth) return null;
-    return { x: 0, y: 0, w: cropEl.offsetWidth, h: cropEl.offsetHeight };
+    const c = canvas();
+    if (!c || !c.width || !c.clientWidth) return null;
+    const k = c.clientWidth / c.width;
+    const m = focusMonitor();
+    if (!m) return { x: c.offsetLeft, y: c.offsetTop, w: c.clientWidth, h: c.clientHeight };
+    return { x: c.offsetLeft + m.x * k, y: c.offsetTop + m.y * k, w: m.w * k, h: m.h * k };
 }
 
 function fitScale(R) {
@@ -391,7 +360,7 @@ function fitScale(R) {
 
 function applyLocal() {
     const R = regionLayout();
-    if (!R) { view.style.transform = ''; return; }
+    if (!R) { view.style.transform = ''; view.style.clipPath = ''; return; }
     const W = stage.clientWidth, H = stage.clientHeight;
     const s0 = fitScale(R);
     local.s = Math.max(s0, Math.min(s0 * 8, local.s));
@@ -402,6 +371,9 @@ function applyLocal() {
     local.tx = cw <= W + 0.5 ? (W - cw) / 2 - R.x * s : Math.min(-R.x * s, Math.max(W - (R.x + R.w) * s, local.tx));
     local.ty = ch <= H + 0.5 ? (H - ch) / 2 - R.y * s : Math.min(-R.y * s, Math.max(H - (R.y + R.h) * s, local.ty));
     view.style.transform = `translate(${local.tx}px, ${local.ty}px) scale(${s})`;
+    view.style.clipPath = focusMonitor()
+        ? `inset(${R.y}px ${view.clientWidth - R.x - R.w}px ${view.clientHeight - R.y - R.h}px ${R.x}px)`
+        : '';
     $('#reset-zoom').hidden = s <= s0 * 1.001;
     hideMarker();
 }
@@ -416,11 +388,10 @@ function resetView() {
 function refreshLayout() {
     const c = canvas();
     screens.focus = chooseFocus();
-    const key = [c?.width, c?.height, stage.clientWidth, stage.clientHeight, screens.focus,
+    const key = [c?.width, c?.height, c?.clientWidth, stage.clientWidth, stage.clientHeight, screens.focus,
         screens.list.map((m) => `${m.device}:${m.x},${m.y},${m.w},${m.h}`).join('|'), screens.virtual].join();
     if (key !== screens.key) {
         screens.key = key;
-        sizeCrop();
         resetView();
         renderRail();
     }
@@ -968,13 +939,10 @@ function connect() {
         credentials: settings.password ? { password: settings.password } : undefined,
         wsProtocols: ['binary'],
     });
-    // noVNC keeps the full-size picture hidden; the shown monitor is copied
-    // into #crop after every update (see sizeCrop).
+    // Draw the picture at its own size and scale it with #view's transform:
+    // letting noVNC shrink it first, then zooming into one monitor, blurs it.
     rfb.scaleViewport = false;
-    screenEl.style.display = 'none';      // shown through #crop instead
-    const display = rfb._display;
-    const flip = display.flip.bind(display);
-    display.flip = (...a) => { flip(...a); cropChanged(); };
+    screenEl.style.overflow = 'hidden';
     rfb.clipViewport = false;
     rfb.resizeSession = false;
     rfb.focusOnClick = false;
@@ -1144,4 +1112,4 @@ if (params.has('autoconnect') || settings.password || params.has('nopassword')) 
 else showConnect();
 
 // Exposed for debugging and the automated tests.
-window.cadpad = { engine, settings, get rfb() { return rfb; }, get cropRegion() { return cropRegion; }, connect, disconnect, toRemote };
+window.cadpad = { engine, settings, get rfb() { return rfb; }, connect, disconnect, toRemote };

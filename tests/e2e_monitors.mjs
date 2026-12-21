@@ -90,8 +90,8 @@ try {
     await page.click('#popover button:has-text("iPad screen")');
     await sleep(200);
 
-    const sizes = await page.evaluate(() => [document.querySelector('#crop').width, window.cadpad.cropRegion.w]);
-    assert.equal(sizes[0], sizes[1], `shown monitor copied at full resolution: ${sizes}`);
+    const sizes = await page.evaluate(() => { const c = document.querySelector('#screen canvas'); return [c.width, c.clientWidth]; });
+    assert.equal(sizes[0], sizes[1], `picture drawn at full size, then scaled: ${sizes}`);
     console.log('ok  picture drawn at full resolution');
 
     // Lock the PC: the iPad jumps to the main screen (sign-in), then back.
