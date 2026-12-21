@@ -133,6 +133,7 @@ class ParsecVdd:
             iface = SP_DEVICE_INTERFACE_DATA()
             iface.cbSize = ctypes.sizeof(iface)
             i = 0
+            open_error = None
             while s.SetupDiEnumDeviceInterfaces(info, None, ctypes.byref(guid), i, ctypes.byref(iface)):
                 i += 1
                 need = ctypes.c_uint32(0)
@@ -151,7 +152,16 @@ class ParsecVdd:
                 h = k.CreateFileW(path, GENERIC_RW, 0x1 | 0x2, None, 3, FLAGS, None)
                 if h and h != ctypes.c_void_p(-1).value:
                     return h
-            raise DriverError("Parsec Virtual Display Driver is not installed or not running")
+                open_error = ctypes.get_last_error()
+            if i == 0:
+                raise DriverError("no Parsec Virtual Display Adapter found. Check Device Manager > Display "
+                                  "adapters: it may be missing, disabled or showing an error")
+            hints = {5: "access denied: run start.bat as Administrator, and close any other app that "
+                        "controls the virtual display (Parsec, ParsecVDisplay)",
+                     32: "in use by another app (Parsec or ParsecVDisplay): close it",
+                     2: "the adapter is not running: restart it in Device Manager or reboot"}
+            raise DriverError(f"cannot open the Parsec Virtual Display Adapter (Windows error {open_error}"
+                              f"{': ' + hints[open_error] if open_error in hints else ''})")
         finally:
             s.SetupDiDestroyDeviceInfoList(info)
 

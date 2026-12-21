@@ -302,7 +302,7 @@ const local = { s: 1, tx: 0, ty: 0, mode: false };
 // ---- monitors: with several screens, TightVNC sends one wide picture; show
 // one monitor of it at a time (a virtual iPad-sized one when there is one).
 
-const screens = { list: [], mapped: [], virtual: null, locked: false, session: 'console', focus: null, key: '', warned: '' };
+const screens = { list: [], mapped: [], virtual: null, locked: false, session: 'console', shared: null, focus: null, key: '', warned: '' };
 
 function focusMonitor() {
     return screens.mapped.find((m) => m.device === screens.focus) || null;
@@ -334,6 +334,8 @@ function mapMonitors() {
 
 function chooseFocus() {
     const list = screens.list;
+    // The bridge has TightVNC send just one monitor: show the whole picture.
+    if (screens.shared) { screens.mapped = []; return null; }
     if (!mapMonitors()) return null;
     const primary = list.find((m) => m.primary) || list[0];
     if (screens.locked) return primary.device;             // sign-in screen lives there
@@ -389,7 +391,7 @@ function refreshLayout() {
     const c = canvas();
     screens.focus = chooseFocus();
     const key = [c?.width, c?.height, c?.clientWidth, stage.clientWidth, stage.clientHeight, screens.focus,
-        screens.list.map((m) => `${m.device}:${m.x},${m.y},${m.w},${m.h}`).join('|'), screens.virtual].join();
+        screens.list.map((m) => `${m.device}:${m.x},${m.y},${m.w},${m.h}`).join('|'), screens.virtual, screens.shared].join();
     if (key !== screens.key) {
         screens.key = key;
         resetView();
@@ -437,6 +439,7 @@ async function refreshMonitors() {
         screens.virtual = d.virtual || null;
         screens.locked = !!d.locked;
         screens.session = d.session || 'console';
+        screens.shared = d.shared || null;
         const remote = awayFromPC(screens.session);
         if (remote && !wasRemote) { $('#rdp').hidden = false; diagInfo('Windows is in a Remote Desktop session'); }
         if (!remote && wasRemote) {
@@ -726,16 +729,22 @@ function makeButton(entry) {
     return b;
 }
 
+// The monitor on the iPad: the one TightVNC sends, or the part we show.
+function shownDevice() {
+    return screens.shared ? (screens.shared === 'all' ? null : screens.shared) : screens.focus;
+}
+
 function screensMenu() {
+    const shown = shownDevice();
     const items = screens.list.map((m, i) => {
         const name = m.device === screens.virtual ? 'iPad screen' : m.primary ? 'Main screen' : `Screen ${i + 1}`;
         return {
-            label: `${m.device === screens.focus ? '● ' : ''}${name} · ${m.w}×${m.h}`,
+            label: `${m.device === shown ? '● ' : ''}${name} · ${m.w}×${m.h}`,
             run: () => pickScreen(m.device === screens.virtual ? 'auto' : m.device),
         };
     });
-    items.push({ label: `${screens.focus ? '' : '● '}All screens`, run: () => pickScreen('all') });
-    if (screens.focus) {
+    items.push({ label: `${shown ? '' : '● '}All screens`, run: () => pickScreen('all') });
+    if (shown) {
         items.push({ label: 'Bring SolidWorks here', run: bringHere });
     }
     return items;
@@ -744,15 +753,32 @@ function screensMenu() {
 function pickScreen(choice) {
     settings.screenChoice = choice;
     saveSettings();
+    sendScreenChoice();
     refreshLayout();
     if (settings.displayMode === 'resize') requestDisplay(true);
+}
+
+// Tell the bridge which monitor to have TightVNC send.
+async function sendScreenChoice() {
+    if (settings.url.trim()) return;
+    try {
+        const r = await fetch('share', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ choice: settings.screenChoice || 'auto' }),
+        });
+        if (r.ok) {
+            screens.shared = (await r.json()).shared || null;
+            refreshLayout();
+            renderRail();
+        }
+    } catch { /* older bridge */ }
 }
 
 async function bringHere() {
     try {
         const r = await fetch('bringhere', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ device: screens.focus }),
+            body: JSON.stringify({ device: shownDevice() }),
         });
         const d = await r.json();
         flash(d.ok ? `Moved "${d.window}" here` : 'SolidWorks window not found');
@@ -956,7 +982,7 @@ function connect() {
         const c = canvas();
         diagInfo(`connected: picture ${c?.width}x${c?.height}, iPad view ${stage.clientWidth}x${stage.clientHeight}, ` +
             `screen mode ${settings.displayMode}`);
-        refreshMonitors().then(() => requestDisplay(true));
+        sendScreenChoice().then(refreshMonitors).then(() => requestDisplay(true));
         setPictureMode(false);
         connectDlg.close();
         setStatus('');

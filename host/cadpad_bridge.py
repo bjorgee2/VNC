@@ -29,6 +29,7 @@ from aiohttp import WSMsgType, web
 
 from display import DisplayManager
 from virtual_display import VirtualMonitorManager
+from vnc_share import VncShare
 import windows_util
 
 log = logging.getLogger("cadpad")
@@ -46,7 +47,9 @@ ALLOW = web.AppKey("allow", object)
 STATUS = web.AppKey("status", dict)
 DISPLAY = web.AppKey("display", DisplayManager)
 VIRTUAL = web.AppKey("virtual", VirtualMonitorManager)
-FIXES = web.AppKey("fixes", dict)   # automatic repairs: enabled + when last done
+FIXES = web.AppKey("fixes", dict)
+SHARE = web.AppKey("share", VncShare)
+CHOICE = web.AppKey("choice", dict)   # which monitor the iPad wants: "auto", "all" or a device   # automatic repairs: enabled + when last done
 
 # TightVNC sometimes sends its greeting and then hangs (typically after the
 # desktop moved to or from Remote Desktop). Restart it when that happens.
@@ -134,6 +137,8 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
     log.info("session start %s -> %s:%s", peer, host, port)
     request.app[DISPLAY].session_started()
     request.app[VIRTUAL].session_started()
+    request.app[SHARE].sessions += 1
+    await update_share(request.app)
 
     status = request.app[STATUS]
     received = 0
@@ -197,6 +202,9 @@ async def websockify(request: web.Request) -> web.WebSocketResponse:
             await writer.wait_closed()
         except OSError:
             pass
+        request.app[SHARE].sessions = max(0, request.app[SHARE].sessions - 1)
+        if request.app[SHARE].sessions == 0:
+            asyncio.get_running_loop().create_task(share_whole_desktop_later(request.app))
         request.app[DISPLAY].session_ended()
         request.app[VIRTUAL].session_ended()
         log.info("session end %s (%d bytes from VNC in %.1fs)", peer, received,
@@ -331,6 +339,7 @@ async def display_handler(request: web.Request) -> web.Response:
                 log.warning("virtual monitor setup timed out; using a real monitor instead")
                 result = {"ok": False}
             if result.get("ok"):
+                await update_share(request.app)
                 return web.json_response(result)
             device = None  # fall back to the primary monitor
         else:
@@ -341,7 +350,55 @@ async def display_handler(request: web.Request) -> web.Response:
     result = request.app[DISPLAY].request(w, h, scale, device)
     if not result.get("ok"):
         log.info("resolution matching skipped: %s", result.get("reason"))
+    await update_share(request.app)
     return web.json_response(result)
+
+
+def share_target(app: web.Application) -> tuple[dict | None, str]:
+    """What TightVNC should send: (target for vnc_share, device or "all")."""
+    mons = app[DISPLAY].monitors()
+    primary = next((m for m in mons if m["primary"]), None)
+    if len(mons) < 2 or primary is None:
+        return None, "all"
+    if windows_util.is_locked():
+        return {"primary": True}, primary["device"]        # the sign-in screen
+    choice = app[CHOICE].get("choice", "auto")
+    if choice == "all":
+        return None, "all"
+    by_device = {m["device"]: m for m in mons}
+    device = choice if choice in by_device else app[VIRTUAL].device
+    m = by_device.get(device) or primary
+    if m is primary:
+        return {"primary": True}, primary["device"]
+    return m, m["device"]
+
+
+async def update_share(app: web.Application) -> None:
+    share = app[SHARE]
+    if share.sessions == 0 or not share.available():
+        return
+    if windows_util.session_state() not in ("console", "unknown"):
+        return
+    target, device = share_target(app)
+    await asyncio.to_thread(share.apply, target, device)
+
+
+async def share_whole_desktop_later(app: web.Application) -> None:
+    await asyncio.sleep(5)
+    if app[SHARE].sessions == 0:
+        await asyncio.to_thread(app[SHARE].reset)
+
+
+async def share_handler(request: web.Request) -> web.Response:
+    """The iPad picks which monitor to see: "auto", "all" or a device name."""
+    try:
+        choice = str((await request.json())["choice"])
+    except (ValueError, KeyError, TypeError):
+        raise web.HTTPBadRequest(text="expected {choice}")
+    request.app[CHOICE]["choice"] = choice
+    await update_share(request.app)
+    share = request.app[SHARE]
+    return web.json_response({"ok": True, "shared": share.device if share.current else None})
 
 
 async def monitors_handler(request: web.Request) -> web.Response:
@@ -357,6 +414,8 @@ async def monitors_handler(request: web.Request) -> web.Response:
     if sig != request.app[STATUS].get("_monitors"):
         request.app[STATUS]["_monitors"] = sig
         log.info("monitors: %s", sig or "none reported")
+    await update_share(request.app)      # follows lock / unlock and new monitors
+    share = request.app[SHARE]
     return web.json_response({
         "monitors": mons,
         "virtual": vm.device,
@@ -364,6 +423,9 @@ async def monitors_handler(request: web.Request) -> web.Response:
         "session": session,
         "resize": request.app[DISPLAY].available,
         "virtualAvailable": vm.available(),
+        # The monitor TightVNC sends ("all" = whole desktop); null if it
+        # sends the whole desktop and the iPad should pick a part itself.
+        "shared": share.device if share.current else None,
     }, headers={"Cache-Control": "no-store"})
 
 
@@ -408,13 +470,16 @@ def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
              allow: list[str] | None = DEFAULT_ALLOW,
              display: DisplayManager | None = None,
              virtual: VirtualMonitorManager | None = None,
-             fixes: bool = False) -> web.Application:
+             fixes: bool = False,
+             share: VncShare | None = None) -> web.Application:
     app = web.Application(middlewares=[allowlist_mw, no_cache_mw])
     app[TARGET] = target
     app[CLIENT] = client_dir
     app[ALLOW] = None if allow is None else [ipaddress.ip_network(a, strict=False) for a in allow]
     app[STATUS] = {}
     app[FIXES] = {"enabled": fixes}
+    app[SHARE] = share or VncShare(enabled=False)
+    app[CHOICE] = {"choice": "auto"}
     app[DISPLAY] = display or DisplayManager(enabled=False)
     app[VIRTUAL] = virtual or VirtualMonitorManager(app[DISPLAY], enabled=False)
     app.on_startup.append(_quiet_resets)
@@ -426,6 +491,7 @@ def make_app(target: tuple[str, int], client_dir: Path = CLIENT_DIR,
     app.router.add_post("/bringhere", bring_here_handler)
     app.router.add_post("/console", console_handler)
     app.router.add_get("/log", log_handler)
+    app.router.add_post("/share", share_handler)
     app.router.add_get("/", index)
     app.router.add_static("/", client_dir, show_index=False, follow_symlinks=False)
     return app
@@ -504,6 +570,8 @@ def main(argv: list[str] | None = None) -> None:
                    help="never change the PC's display resolution to match the iPad")
     p.add_argument("--no-virtual", action="store_true",
                    help="never create a virtual monitor for the iPad")
+    p.add_argument("--no-share", action="store_true",
+                   help="send the iPad the whole desktop instead of only the monitor it shows")
     p.add_argument("--no-fixes", action="store_true",
                    help="don't restart a stuck VNC service or move Windows back from Remote Desktop")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -530,9 +598,11 @@ def main(argv: list[str] | None = None) -> None:
     allow = None if a.allow_any else (a.allow or DEFAULT_ALLOW)
     display = DisplayManager(enabled=not a.no_resize)
     virtual = VirtualMonitorManager(display, enabled=not a.no_virtual)
+    share = VncShare(enabled=sys.platform == "win32" and not a.no_share)
     atexit.register(virtual.shutdown)
+    atexit.register(share.reset)        # runs first: whole desktop again
     app = make_app(parse_target(a.vnc), client_dir, allow, display, virtual,
-                   fixes=sys.platform == "win32" and not a.no_fixes)
+                   fixes=sys.platform == "win32" and not a.no_fixes, share=share)
 
     scheme = "https" if ssl_ctx else "http"
     print(f"\nCADPad bridge -> VNC at {a.vnc}")

@@ -210,8 +210,13 @@ To switch this off on the PC, start the bridge with `--no-virtual`.
     scaling in the NVIDIA, AMD or Intel control panel for more 4:3 and 16:10
     choices. With no monitor attached, an HDMI dummy plug or a virtual display
     driver offers nearly any mode.
-- **Several monitors.** TightVNC sends all of them as one wide picture, and the
-  iPad shows one at a time (see 🖥 Screens above).
+- **Several monitors.** The bridge has TightVNC send only the monitor the
+  iPad shows (`tvnserver -controlservice -sharerect …`): the iPad-sized monitor,
+  the main screen while the PC is locked, or the one you pick under 🖥 Screens.
+  The whole desktop is shared again 5 seconds after the iPad disconnects.
+  That keeps the picture sharp and small. If TightVNC's control interface is
+  password-protected, this can't work and the iPad crops the whole desktop
+  instead (blurrier); turn it off with `--no-share`.
 - **Picture quality.** CADPad drops JPEG quality while you orbit, pan or zoom.
   When you stop, it switches to lossless and asks for the whole screen again,
   so text is as sharp as on the PC. On a slow network, turn off *Lossless when
